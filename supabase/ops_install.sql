@@ -539,3 +539,70 @@ grant execute on function ops.ops_locked(), ops.ops_is_owner(), ops.ops_is_staff
 grant all on all tables    in schema ops to anon, authenticated, service_role;
 grant all on all sequences in schema ops to anon, authenticated, service_role;
 revoke all on ops.ops_secrets, ops.ops_sessions, ops.ops_login_attempts from anon, authenticated;
+
+-- ═══════════════════════════════════════════════════════════════════════════
+-- Telegram bot (ops-telegram-bot function): who may use it, one-time connect
+-- codes, and each chat's in-progress conversation. Only the bot function
+-- (service role) reads these; the app uses the two functions below.
+-- ═══════════════════════════════════════════════════════════════════════════
+create table if not exists ops.telegram_users (
+  tg_user_id   bigint primary key,
+  tg_name      text,
+  name         text not null,              -- shown as "logged by"
+  role         text not null,              -- admin | manager | tailor
+  employee_id  uuid references ops.employees(id) on delete set null,
+  access_pin_id uuid references ops.access_pins(id) on delete cascade,
+  active       boolean default true,
+  linked_at    timestamptz default now()
+);
+create table if not exists ops.telegram_link_codes (
+  code         text primary key,
+  name         text not null,
+  role         text not null,
+  employee_id  uuid,
+  access_pin_id uuid,
+  expires_at   timestamptz not null default now() + interval '15 minutes'
+);
+create table if not exists ops.telegram_chats (
+  chat_key     text primary key,            -- "<chat id>:<telegram user id>"
+  state        jsonb not null default '{}'::jsonb,
+  updated_at   timestamptz default now()
+);
+alter table ops.telegram_users enable row level security;
+alter table ops.telegram_link_codes enable row level security;
+alter table ops.telegram_chats enable row level security;
+revoke all on ops.telegram_users, ops.telegram_link_codes, ops.telegram_chats from anon, authenticated;
+grant all on ops.telegram_users, ops.telegram_link_codes, ops.telegram_chats to service_role;
+
+-- Logged-in staff get a code to send the bot (/start CODE). Valid 15 minutes.
+create or replace function ops.ops_telegram_link_code() returns json
+language plpgsql security definer set search_path = ops, extensions as $$
+declare s ops.ops_sessions; c text; bot text;
+begin
+  select * into s from ops.ops_sessions where token = ops.ops_token() and not revoked and expires_at > now();
+  if s.token is null or s.role not in ('admin', 'manager', 'tailor') then
+    raise exception 'Log in to the app first' using errcode = 'P0001';
+  end if;
+  delete from ops.telegram_link_codes where expires_at < now();
+  c := lpad((floor(random() * 1000000))::int::text, 6, '0');
+  insert into ops.telegram_link_codes (code, name, role, employee_id, access_pin_id)
+  values (c, coalesce(s.name, 'Staff'), s.role, s.employee_id, s.access_pin_id)
+  on conflict (code) do update set name = excluded.name, role = excluded.role, employee_id = excluded.employee_id,
+    access_pin_id = excluded.access_pin_id, expires_at = now() + interval '15 minutes';
+  select value #>> '{}' into bot from ops.ops_settings where key = 'telegram_bot_username';
+  return json_build_object('code', c, 'bot', bot);
+end $$;
+
+-- Admin: who is connected, and disconnecting someone.
+create or replace function ops.ops_telegram_users() returns setof json
+language sql stable security definer set search_path = ops as $$
+  select json_build_object('tg_user_id', tg_user_id::text, 'tg_name', tg_name, 'name', name, 'role', role, 'linked_at', linked_at)
+  from ops.telegram_users where active and ops.ops_is_admin() order by linked_at
+$$;
+create or replace function ops.ops_telegram_unlink(p_tg_user_id text) returns void
+language plpgsql security definer set search_path = ops as $$
+begin
+  if not ops.ops_is_admin() then raise exception 'Only the admin can do this' using errcode = 'P0001'; end if;
+  delete from ops.telegram_users where tg_user_id = p_tg_user_id::bigint;
+end $$;
+grant execute on function ops.ops_telegram_link_code(), ops.ops_telegram_users(), ops.ops_telegram_unlink(text) to anon, authenticated;

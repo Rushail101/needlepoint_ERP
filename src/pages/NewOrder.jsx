@@ -27,6 +27,11 @@ export default function NewOrder() {
   const [brands, setBrands] = useState([])
   const [savedGarments, setSavedGarments] = useState([])
   const [brandId, setBrandId] = useState(isClient ? user.brandId : '')
+  // "+ New brand": typed in right here and saved together with the order.
+  const NEW_BRAND = '__new__'
+  const isNewBrand = !isClient && brandId === NEW_BRAND
+  const [newBrand, setNewBrand] = useState({ name: '', contact: '', phone: '', logoFile: null, logoPreview: '' })
+  const setNB = (k, v) => setNewBrand(b => ({ ...b, [k]: v }))
   const [poNumber, setPoNumber] = useState('')
   const [status, setStatus] = useState('in_production')
   const [submitting, setSubmitting] = useState(false)
@@ -66,7 +71,7 @@ export default function NewOrder() {
       file: null,
       pdfFile: null,
       techPackUrl: null,
-      saveToCatalog: false,
+      saveToCatalog: true,
       pricePerPiece: '',
       gstRate: 5,
       plannedWork: ['cutting', 'stitching', 'finishing'],
@@ -150,7 +155,7 @@ export default function NewOrder() {
         file: null,
         pdfFile: null,
         techPackUrl: null,
-        saveToCatalog: false,
+        saveToCatalog: true,
         pricePerPiece: '',
         gstRate: 5,
         plannedWork: ['cutting', 'stitching', 'finishing'],
@@ -166,12 +171,16 @@ export default function NewOrder() {
     setItems((prev) => prev.filter((_, i) => i !== idx))
   }
 
-  const proformaOn = mayProforma && makeProforma && !!linkedBrands?.has(currentBrandId)
+  const proformaOn = mayProforma && makeProforma && !!linkedBrands && (isNewBrand || linkedBrands.has(currentBrandId))
 
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (!currentBrandId) {
-      toast('Please select a client brand.', 'error')
+      toast('Please select a client brand, or add a new one.', 'error')
+      return
+    }
+    if (isNewBrand && !newBrand.name.trim()) {
+      toast('Enter the new brand\'s name.', 'error')
       return
     }
 
@@ -188,7 +197,27 @@ export default function NewOrder() {
 
     setSubmitting(true)
     try {
-      const finalBrandId = currentBrandId
+      let finalBrandId = currentBrandId
+      let finalBrandName = brands.find((b) => b.id === currentBrandId)?.name || ''
+      if (isNewBrand) {
+        // Same name as a brand you already have? Use that one, don't make a twin.
+        const typed = newBrand.name.trim()
+        const twin = brands.find((b) => b.name.trim().toLowerCase() === typed.toLowerCase())
+        if (twin) {
+          finalBrandId = twin.id; finalBrandName = twin.name
+          toast(`${twin.name} already exists, so the order is added to it.`, 'info', 6000)
+        } else {
+          const logoUrl = newBrand.logoFile ? await uploadPhoto(newBrand.logoFile, 'brands') : null
+          const { data: nb, error: bErr } = await supabase.from('brands').insert({
+            name: typed, logo_url: logoUrl,
+            contact_person: newBrand.contact.trim() || null, contact_phone: newBrand.phone.trim() || null,
+          }).select().single()
+          if (bErr) throw new Error(`Saving the brand: ${bErr.message}`)
+          finalBrandId = nb.id; finalBrandName = nb.name
+          setBrands((prev) => [...prev, nb].sort((a, z) => a.name.localeCompare(z.name)))
+          setBrandId(nb.id)
+        }
+      }
       const cleanPo = poNumber.trim().toUpperCase() || null
       const orderKeys = new Set()
 
@@ -270,7 +299,7 @@ export default function NewOrder() {
         }
       }
 
-      const brandName = brands.find((b) => b.id === finalBrandId)?.name || 'Independent'
+      const brandName = finalBrandName || 'Independent'
       const batchData = {
         po_number: cleanPo || 'N/A',
         items: items.map((it) => {
@@ -332,6 +361,19 @@ export default function NewOrder() {
       </div>
 
       <form onSubmit={handleSubmit} className="space-y-4">
+        {!isClient && (
+          <div className="grid grid-cols-2 gap-3">
+            {[['in_production', '🏭', 'Production order', 'Bulk pieces by size, at your rate'],
+              ['sampling', '🧪', 'Sampling order', `One sample, sample fee ₹${SAMPLE_FEE_BASE.toLocaleString('en-IN')} + GST`]].map(([v, icon, title, sub]) => (
+              <button key={v} type="button" onClick={() => setStatus(v)}
+                className={`text-left rounded-2xl p-4 border-2 transition ${status === v ? 'border-brand-500 bg-brand-950/40' : 'border-gray-800 bg-gray-900 hover:border-gray-600'}`}>
+                <span className="text-2xl">{icon}</span>
+                <span className={`block font-bold mt-1 ${status === v ? 'text-brand-300' : 'text-gray-100'}`}>{title}</span>
+                <span className="block text-[11px] text-gray-500 mt-0.5">{sub}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <div className="bg-gray-900 border border-gray-800 rounded-2xl p-4 sm:p-5 grid grid-cols-1 sm:grid-cols-4 gap-3">
           <div>
             <label className={labelClass}>Client Brand*</label>
@@ -352,6 +394,7 @@ export default function NewOrder() {
                 required
               >
                 <option value="">Select Brand</option>
+                <option value={NEW_BRAND}>➕ New brand…</option>
                 {brands.map((b) => (
                   <option key={b.id} value={b.id}>
                     {b.name}
@@ -389,17 +432,43 @@ export default function NewOrder() {
             <input type="date" value={dueDate} min={isClient ? todayISO() : undefined} onChange={(e) => setDueDate(e.target.value)} className={inputClass} />
           </div>
 
-          {!isClient && (
-            <div>
-              <label className={labelClass}>Order State</label>
-              <select value={status} onChange={(e) => setStatus(e.target.value)} className={inputClass}>
-                <option value="in_production">In Production</option>
-                <option value="sampling">Sampling</option>
-                <option value="on_hold">On Hold</option>
-              </select>
-            </div>
-          )}
+
         </div>
+
+        {isNewBrand && (
+          <div className="bg-gray-900 border border-brand-900/60 rounded-2xl p-4 sm:p-5">
+            <p className="text-xs uppercase font-bold text-brand-400 tracking-wider mb-3">New brand: saved with this order</p>
+            <div className="flex gap-4 items-start">
+              <label className="shrink-0 w-20 h-20 rounded-xl border-2 border-dashed border-gray-700 bg-gray-950 flex items-center justify-center cursor-pointer overflow-hidden hover:border-gray-500" title="Logo or brand photo">
+                {newBrand.logoPreview
+                  ? <img src={newBrand.logoPreview} alt="" className="w-full h-full object-contain" />
+                  : <span className="text-[10px] text-gray-500 text-center leading-tight px-1">＋<br />Logo / photo</span>}
+                <input type="file" accept="image/*" className="hidden" onChange={(e) => {
+                  const f = e.target.files?.[0]; if (!f) return
+                  setNewBrand(b => ({ ...b, logoFile: f, logoPreview: URL.createObjectURL(f) }))
+                }} />
+              </label>
+              <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-3">
+                  <label className={labelClass}>Brand name*</label>
+                  <input value={newBrand.name} onChange={(e) => setNB('name', e.target.value)} placeholder="e.g. Cayani" className={inputClass} />
+                  {newBrand.name.trim() && brands.some(b => b.name.trim().toLowerCase() === newBrand.name.trim().toLowerCase()) && (
+                    <p className="text-[11px] text-amber-300 -mt-2 mb-1">You already have a brand with this name. The order will go to it.</p>
+                  )}
+                </div>
+                <div>
+                  <label className={labelClass}>Contact person</label>
+                  <input value={newBrand.contact} onChange={(e) => setNB('contact', e.target.value)} className={inputClass} />
+                </div>
+                <div>
+                  <label className={labelClass}>Phone / WhatsApp</label>
+                  <input value={newBrand.phone} onChange={(e) => setNB('phone', e.target.value)} inputMode="tel" className={inputClass} />
+                </div>
+              </div>
+            </div>
+            <p className="text-[11px] text-gray-500 mt-1">Saved to Brands when you submit, and added as a client in the invoice app automatically. Add GSTIN and billing details later on the Brands page if needed.</p>
+          </div>
+        )}
 
         <div className="space-y-4">
           {items.map((it, idx) => (
@@ -422,7 +491,7 @@ export default function NewOrder() {
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <label className={labelClass}>
-                    {currentBrandId ? 'Select Catalog Style or Enter Custom' : 'Select a Brand Above First'}
+                    {isNewBrand ? 'Product' : currentBrandId ? 'Pick a saved product, or enter a new one' : 'Select a Brand Above First'}
                   </label>
                   {it.pickedGarmentId && (
                     <button
@@ -486,8 +555,10 @@ export default function NewOrder() {
                   </div>
                 ) : (
                   <p className="text-xs text-gray-500 italic py-1">
-                    {currentBrandId
-                      ? 'No reusable catalog items found for this brand. Fill in details below to create one.'
+                    {isNewBrand
+                      ? 'New brand: enter the product below. It\'s saved to this brand\'s catalog for next time.'
+                      : currentBrandId
+                      ? 'No saved products for this brand yet. Enter one below and it\'s saved for next time.'
                       : 'Select a client brand above to view their catalog styles.'}
                   </p>
                 )}
@@ -677,7 +748,7 @@ export default function NewOrder() {
                     }}
                     className="rounded border-gray-700 bg-gray-950 text-brand-600 focus:ring-brand-500"
                   />
-                  <span>Save this style to reusable catalog for future orders</span>
+                  <span>Save this product to the brand's catalog for next time</span>
                 </label>
               )}
             </div>
@@ -693,7 +764,7 @@ export default function NewOrder() {
         </div>
 
         {mayProforma && linkedBrands && currentBrandId && (
-          linkedBrands.has(currentBrandId) ? (
+          (isNewBrand || linkedBrands.has(currentBrandId)) ? (
             <label className="flex items-start gap-3 bg-gray-900 border border-gray-800 rounded-2xl p-3.5 mb-3 cursor-pointer">
               <input type="checkbox" checked={makeProforma} onChange={e => setMakeProforma(e.target.checked)} className="mt-0.5 w-4 h-4 accent-orange-600" />
               <span>
