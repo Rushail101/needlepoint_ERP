@@ -842,6 +842,8 @@ class Bot {
     if (r) {
       if (d.amount == null && r.amount) d.amount = r.amount;
       d.payee = r.payee; d.ref = r.ref; if (r.date) d.date = r.date;
+      if (!d.note && r.remarks) d.note = r.remarks;   // remark typed while paying, e.g. "sunil adv"
+
       d.read = true;
     }
     this.st = { flow: 'exp', d };

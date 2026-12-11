@@ -16,7 +16,7 @@ export const CAT_ICON: Record<string, string> = {
 const CAT_WORDS: [RegExp, string][] = [
   [/\b(fabric|kapda|kapde|cloth|thaan|than|yarn|thread|dhaga|dhage|button|buttons|zip|zips|zipper|chain|elastic|lace|interlining|fusing|rib|trims?|velcro|drawcord|eyelets?|rivets?|label|labels|lining|canvas|denim|fleece|terry|cotton|poly(ester)?|lycra|dye|dyes)\b/, 'Raw Materials'],
   [/\b(embroidery|embroider|emb|printing|print|screen ?print|dtf|dtg|sublimation|washing|wash|dyeing|kaaj|kaj|button ?hole|press|ironing|job ?work|jobwork|fusing work|cutting job|stitching job|fabricator|tailor bill)\b/, 'Job work'],
-  [/\b(salary|salaries|wage|wages|advance|labour|labor|karigar|helper|overtime|ot|bonus|tankha|tankhwa)\b/, 'Wages & Salaries'],
+  [/\b(salary|salaries|wage|wages|advance|adv|labour|labor|karigar|helper|overtime|ot|bonus|tankha|tankhwa)\b/, 'Wages & Salaries'],
   [/\b(rent|kiraya|lease)\b/, 'Rent'],
   [/\b(electricity|bijli|light bill|power|bses|water|pani|internet|wifi|broadband|airtel|jio|recharge|phone bill|mobile bill|gas)\b/, 'Utilities'],
   [/\b(courier|delhivery|dtdc|bluedart|blue dart|shiprocket|porter|tempo|loading|unloading|freight|transport|transporter|cargo|parcel|shipping|e ?way|dispatch|godown)\b/, 'Shipping & Freight'],
@@ -112,6 +112,23 @@ function findPayee(lines: string[]): string | null {
   const all = lines.join('\n');
   const m = all.match(/(?:paid|sent|transferred)\s+to\s+([A-Za-z][A-Za-z .&'\-]{2,40})/i);
   if (m && !NOT_NAME.test(m[1])) return titleCase(m[1].trim());
+  // labels too faint to read: the payee is usually the name in capitals (ICICI BizPay, PhonePe)
+  const caps = lines.find(l => /^[A-Z][A-Z .&'\-]{2,50}$/.test(l) && l.trim().split(/\s+/).length <= 6 && !/\b(UPI|ICICI|BANK|PAYMENT|SUCCESS|PAID|POWERED|NPCI|BHIM)\b/.test(l));
+  return caps ? titleCase(caps.trim()) : null;
+}
+
+// What the payer typed when paying ("sunil adv"): ICICI BizPay shows it as Remarks under "Payment from".
+const JUNK = /pdf|back to home|another payment|powered|share|download|@|\d{6,}|successful|unified/i;
+function findRemarks(lines: string[], payee: string | null): string | null {
+  const ok = (v: string) => { const c = v.replace(/[^A-Za-z0-9 &.,'\/\-]/g, ' ').replace(/\s{2,}/g, ' ').trim(); return c.length >= 2 && /[a-z]{2}/i.test(c) && c.length <= 80 && !JUNK.test(v) && c.toLowerCase() !== (payee || '').toLowerCase() ? c : null; };
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(?:remarks?|note|message|purpose|description|comment)\b\s*[:\-]?\s*(.*)$/i);
+    if (m) { const v = ok(m[1]) || (lines[i + 1] && !/^(payment|amount|paid|to|from)\b/i.test(lines[i + 1]) ? ok(lines[i + 1]) : null); if (v) return v; }
+  }
+  // no label read: the line after our own account (…ibz@icici / Payment from) is the remark
+  let own = lines.findIndex(l => /@icici\b/i.test(l));
+  if (own < 0) own = lines.findIndex(l => /payment from/i.test(l));
+  if (own >= 0) for (const l of lines.slice(own + 1, own + 3)) { if (/^remarks?$/i.test(l.trim())) continue; const v = ok(l.replace(/^remarks?\s*[:\-]?\s*/i, '')); if (v) return v; }
   return null;
 }
 const titleCase = (s: string) => s.toLowerCase().replace(/\b[a-z]/g, c => c.toUpperCase());
@@ -138,17 +155,19 @@ function findAmount(lines: string[]): number | null {
   return scored[0].n;
 }
 
-export type Receipt = { amount: number | null; payee: string | null; ref: string | null; date: string | null; failed: boolean; received: boolean; text: string };
+export type Receipt = { amount: number | null; payee: string | null; ref: string | null; date: string | null; remarks: string | null; failed: boolean; received: boolean; text: string };
 
 export function readReceipt(text: string, today: Date): Receipt {
   const clean = String(text || '').replace(/\r/g, '');
   const lines = clean.split('\n').map(s => s.trim()).filter(Boolean);
   const low = clean.toLowerCase();
+  const payee = findPayee(lines);
   return {
     amount: findAmount(lines),
-    payee: findPayee(lines),
+    payee,
     ref: findRef(lines),
     date: findDate(clean, today),
+    remarks: findRemarks(lines, payee),
     failed: /\b(failed|failure|declined|unsuccessful|reversed|pending)\b/.test(low) && !/\b(successful|success|completed)\b/.test(low),
     received: /\b(received from|money received|credited to your|payment received)\b/.test(low),
     text: clean.slice(0, 2000),
