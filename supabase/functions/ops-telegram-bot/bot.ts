@@ -8,6 +8,8 @@
 // ctx.db  = supabase-js client on schema `ops` (service role)
 // ctx.acc = supabase-js client on schema `accounts_erp` (service role)
 // ctx.tg(method, body) calls the Telegram Bot API; ctx.alert(text) posts to the team group.
+// ctx.download(file_id) → { bytes, path };  ctx.ocr(bytes, filename) → screenshot text or null.
+import { EXPENSE_CATEGORIES, CAT_ICON, guessCategory, parseTypedExpense, readReceipt } from './expense.ts';
 
 // ── shared tables (same as the app) ───────────────────────────────────────
 export const WORK_TYPES = [
@@ -143,6 +145,22 @@ export function parseDate(text: string, today: Date): string | null {
   return iso(r);
 }
 const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const inr2 = (n: unknown) => '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+// dates for expenses are in the past: "8 dec" in January means last December
+export function parsePastDate(text: string, today: Date): string | null {
+  const t = String(text || '').trim().toLowerCase();
+  const back = (n: number) => { const r = new Date(today); r.setDate(r.getDate() - n); return iso(r); };
+  if (/^(today|aaj)$/.test(t)) return back(0);
+  if (/^(yesterday|kal)$/.test(t)) return back(1);
+  if (/^(day before yesterday|parso|parson)$/.test(t)) return back(2);
+  const x = t.match(/^(\d{1,2})\s*(?:d|day|days)\s*ago$/); if (x) return back(+x[1]);
+  const d = parseDate(t, today);
+  if (!d) return null;
+  const r = new Date(d + 'T00:00:00');
+  const hasYear = /^\d{1,2}\D+\d{1,2}\D+\d{2,4}$|^\d{1,2}\s*[a-z]+\s*\d{2,4}$|^[a-z]+\s*\d{1,2}\s+\d{2,4}$/.test(t);
+  if (r > today && !hasYear) r.setFullYear(r.getFullYear() - 1);
+  return r > today ? null : iso(r);
+}
 const fmtDay = (s: string) => new Date(s + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 
 export function suggestedStage(stage: string, sizes: any[], logs: any[]) {
@@ -177,6 +195,8 @@ export async function handleUpdate(update: any, ctx: any) {
       await bot.onButton(String(cb.data || ''));
     } else if (typeof msg?.text === 'string') {
       await bot.onText(msg.text.trim());
+    } else if (msg && (msg.photo || msg.document) && msg.chat?.type === 'private') {
+      await bot.onMedia(msg);
     } else if (msg) {
       await bot.say('I can read text and buttons. Type <b>menu</b> to start.');
     }
@@ -243,19 +263,22 @@ class Bot {
     if (f === 'dispatch') return this.dispatchButton(k, v);
     if (f === 'stage') return this.stageButton(k, v);
     if (f === 'order') return this.orderButton(k, v);
+    if (f === 'exp') return this.expButton(k, v);
   }
 
   menuButtons() {
     const r = [[b('📋 Log work', 'm:log')]];
-    if (this.isStaff()) r.push([b('🔁 Change stage', 'm:stage'), b('🚚 Dispatch', 'm:dispatch')], [b('➕ New order', 'm:order')]);
+    if (this.isStaff()) r.push([b('🔁 Change stage', 'm:stage'), b('🚚 Dispatch', 'm:dispatch')], [b('➕ New order', 'm:order')], [b('💸 Expense', 'm:exp'), b('📊 Spent', 'm:spent')]);
     return r;
   }
   async menu(note = '') {
-    return this.say(`${note ? note + '\n\n' : ''}What would you like to do, ${esc(this.user.name)}?\n\n<i>Tip: you can also just type, e.g.</i>\n<code>cayani tee 40 stitched</code>\n<code>kite hats to embroidery</code>${this.isStaff() ? '\n<code>urban jacket dispatched m30 l20</code>\n<code>new order</code>' : ''}`, this.menuButtons());
+    return this.say(`${note ? note + '\n\n' : ''}What would you like to do, ${esc(this.user.name)}?\n\n<i>Tip: you can also just type, e.g.</i>\n<code>cayani tee 40 stitched</code>\n<code>kite hats to embroidery</code>${this.isStaff() ? '\n<code>urban jacket dispatched m30 l20</code>\n<code>new order</code>\n<code>paid 500 thread for cayani</code>\n📸 or send a payment screenshot to log an expense' : ''}`, this.menuButtons());
   }
 
   async start(flow: string, preset: any = {}) {
     if (flow !== 'log' && !this.isStaff()) return this.say('Only the admin or a floor manager can do that from Telegram. You can log work.', this.menuButtons());
+    if (flow === 'exp') return this.expStart();
+    if (flow === 'spent') return this.expSummary();
     this.st = { flow, d: { ...preset } };
     if (flow === 'order') return this.orderNext();
     if (this.st.d.pid) return this.next();
@@ -318,6 +341,15 @@ class Bot {
 
   // ── free text: "cayani tee 40 stitched" ──
   async onFreeText(text: string) {
+    const cmd = text.trim().toLowerCase().replace(/@\w+$/, '').replace(/^\//, '');
+    if (/^(exp|expense|add expense|new expense|kharcha|kharch)$/.test(cmd)) return this.start('exp');
+    if (/^(spent|spends|spending|expenses|expense summary|hisab|hisaab|kharcha (today|month|summary))$/.test(cmd)) return this.start('spent');
+    const te = parseTypedExpense(text);
+    if (te) {
+      if (!this.isStaff()) return this.say('Only the admin, partners and floor managers can log expenses.', this.menuButtons());
+      this.st = { flow: 'exp', d: { amount: te.amount, note: te.note || null, method: te.method, date: iso(this.now()), src: 'typed' } };
+      return this.expNext();
+    }
     const p = parseText(text);
     if (p.intent === 'menu' || (!p.intent && !p.terms.length)) return this.menu();
     if (p.intent === 'order') return this.start('order');
@@ -368,6 +400,7 @@ class Bot {
     if (this.st.flow === 'log') return this.logTyped(a, text);
     if (this.st.flow === 'dispatch') return this.dispatchTyped(a, text);
     if (this.st.flow === 'order') return this.orderTyped(a, text);
+    if (this.st.flow === 'exp') return this.expTyped(a, text);
     return this.onFreeText(text);
   }
 
@@ -375,6 +408,9 @@ class Bot {
   looksLikeNewCommand(a: string, text: string) {
     const t = text.trim().toLowerCase();
     if (/^\/?(menu|start|help|new\s*order|add\s*order|order|log|dispatch)\b/.test(t)) return true;
+    if (a === 'exp_bill') return !/^(no|n|skip|nahi|none|no bill)$/.test(t);                          // bill question: anything else is a new message
+    if (a !== 'exp_shot' && a !== 'exp_amount' && parseTypedExpense(text)) return true;               // "paid 500 ..." starts a new expense
+    if (a && a.startsWith('exp_')) return false;
     const p = parseText(text);
     const instruction = p.terms.length > 0 && (p.work || p.stage || p.intent === 'dispatch' || p.intent === 'order');
     if (['size', 'qty', 'rej', 'dqty', 'dsizes'].includes(a)) return p.terms.length > 0 || !!instruction;   // answers are just sizes / numbers
@@ -751,6 +787,251 @@ class Bot {
     await this.reset();
     await this.alert(`🆕 <b>New order</b> (via Telegram, ${esc(this.user.name)})\n<b>${esc(d.brandName)}</b>${d.po ? ` · PO ${esc(d.po)}` : ''}\n${d.items.map((it: any) => `• ${esc(it.name)}: ${esc(sizesText(it.sizes))}`).join('\n')}${d.due ? `\nDelivery by ${fmtDay(d.due)}` : ''}`);
     return this.say(`✅ Order created for <b>${esc(d.brandName)}</b>: ${made.length} garment${made.length > 1 ? 's' : ''}, ${inr(total)} incl. GST.${pfText}`, [[b('➕ Another order', 'm:order'), b('🏠 Menu', 'menu')]]);
+  }
+
+  // ══ EXPENSES ═════════════════════════════════════════════════════════════
+  // Send a payment screenshot (or type "paid 500 thread for cayani") → it reads
+  // amount, payee, date and UTR, asks what it was for, and saves it into the
+  // invoice ERP's Expenses with its journal entry. Then it asks for the bill.
+  async expStart() {
+    if (!this.isStaff()) return this.say('Only the admin, partners and floor managers can log expenses.', this.menuButtons());
+    this.st = { flow: 'exp', d: { date: iso(this.now()) }, await: 'exp_shot' };
+    await this.save();
+    return this.say('💸 Send the <b>payment screenshot</b> 📸\nor type the amount and what it was for, e.g. <code>500 thread for cayani</code>\n<i>Add “cash” if it was paid in cash.</i>', [[b('✖ Cancel', 'x')]]);
+  }
+
+  pickFile(msg: any) {
+    if (msg.photo?.length) {
+      const fit = [...msg.photo].filter((p: any) => !p.file_size || p.file_size <= 1_000_000);   // OCR takes files up to 1 MB
+      const ph = fit.length ? fit[fit.length - 1] : msg.photo[msg.photo.length - 1];
+      return { file_id: ph.file_id, file_uid: ph.file_unique_id, ext: 'jpg', name: 'screenshot.jpg', size: ph.file_size || 0 };
+    }
+    const doc = msg.document;
+    if (doc && (/^image\//.test(doc.mime_type || '') || doc.mime_type === 'application/pdf')) {
+      const ext = doc.mime_type === 'application/pdf' ? 'pdf' : (String(doc.file_name || '').split('.').pop() || 'jpg').toLowerCase();
+      return { file_id: doc.file_id, file_uid: doc.file_unique_id, ext, name: doc.file_name || `file.${ext}`, size: doc.file_size || 0 };
+    }
+    return null;
+  }
+
+  async onMedia(msg: any) {
+    if (!(await this.auth())) return this.say('👋 Connect first: open the Needle Point app → <b>📲 Telegram</b> → <b>Connect</b>, then send the code here.');
+    await this.load();
+    const f = this.pickFile(msg);
+    if (!f) return this.say('I can read photos, image files and PDFs.');
+    if (this.st.flow === 'exp' && this.st.await === 'exp_bill') return this.expSaveBill(f);
+    if (!this.isStaff()) return this.say('Photos here are for logging expenses, which only the admin, partners and floor managers can do.', this.menuButtons());
+    if (this.st.flow && this.st.flow !== 'exp' && (this.st.confirm || this.st.await)) await this.say('ℹ️ Left the earlier entry unsaved; reading this screenshot instead.');
+    await this.ctx.tg('sendChatAction', { chat_id: this.chatId, action: 'typing' }).catch(() => {});
+
+    const d: any = { date: iso(this.now()), method: 'UPI', src: 'shot', file_id: f.file_id, file_uid: f.file_uid, ext: f.ext, fname: f.name };
+    const caption = String(msg.caption || '').trim();
+    if (caption) {
+      const te = parseTypedExpense(caption) || parseTypedExpense('exp ' + caption);
+      if (te) { d.amount = te.amount; d.note = te.note || null; if (/\b(cash|nakad)\b/i.test(caption)) d.method = 'Cash'; }
+      else d.note = caption;
+    }
+    let r: any = null;
+    if (f.size <= 1_000_000 && this.ctx.ocr && this.ctx.download) {
+      try {
+        const file = await this.ctx.download(f.file_id);
+        const text = await this.ctx.ocr(file.bytes, f.name);
+        if (text) r = readReceipt(text, this.now());
+      } catch (e) { console.warn('ocr failed', e); }
+    }
+    if (r) {
+      if (d.amount == null && r.amount) d.amount = r.amount;
+      d.payee = r.payee; d.ref = r.ref; if (r.date) d.date = r.date;
+      d.read = true;
+    }
+    this.st = { flow: 'exp', d };
+
+    // already logged? (same screenshot forwarded, or same UTR)
+    const { data: dup } = await this.ctx.acc.rpc('bot_find_expense_dup', { p_file_uid: d.file_uid, p_reference: d.ref || null });
+    if (dup?.id) {
+      await this.save();
+      return this.say(`⚠️ <b>Already logged</b>${dup.logged_by ? ` by ${esc(dup.logged_by)}` : ''} on ${fmtDay(dup.expense_date)}:\n${inr(dup.amount)} · ${esc(dup.category)}${dup.description ? ` · ${esc(dup.description)}` : ''}${dup.payee ? ` · ${esc(dup.payee)}` : ''}\n\nLog it again?`,
+        [[b('➕ Log again anyway', 'e:dupok')], [b('✖ No, skip it', 'x')]]);
+    }
+    if (r?.failed) {
+      await this.save();
+      return this.say('⚠️ This screenshot looks like a <b>failed or pending</b> payment. Log it anyway?', [[b('Log anyway', 'e:warnok')], [b('✖ Skip', 'x')]]);
+    }
+    if (r?.received) {
+      await this.save();
+      return this.say('⚠️ This looks like money <b>received</b>, not paid. Expenses are for money going out. Log it as an expense anyway?', [[b('Log anyway', 'e:warnok')], [b('✖ Skip', 'x')]]);
+    }
+    return this.expNext();
+  }
+
+  async expNext() {
+    const d = this.st.d;
+    if (!d.amount) {
+      this.st.await = 'exp_amount'; await this.save();
+      const intro = d.src === 'shot' ? (d.read ? 'I couldn\'t read the amount on that screenshot.' : 'Got the screenshot.') : '';
+      return this.say(`${intro ? intro + '\n' : ''}How much was paid? Type the amount, e.g. <code>1250</code>${d.src === 'shot' ? '\n<i>You can add what it was for too: <code>1250 courier to mumbai</code></i>' : ''}`, [[b('✖ Cancel', 'x')]]);
+    }
+    if (!d.category) {
+      d.category = guessCategory(`${d.note || ''} ${d.payee || ''}`);
+      if (!d.category && d.payee) {
+        const { data: last } = await this.ctx.acc.rpc('bot_last_category', { p_payee: d.payee });
+        if (last) { d.category = last; d.learned = true; }
+      }
+    }
+    if (!d.note && !d.askedNote) {
+      d.askedNote = true; this.st.await = 'exp_note'; await this.save();
+      return this.say(`${this.expHeadline()}\n\n<b>What was it for?</b> Type it, e.g. <code>thread for cayani</code>\n<i>or just tap a category:</i>`,
+        [...rows(EXPENSE_CATEGORIES.map((c, i) => b(`${CAT_ICON[c]} ${c}`, `ec:${i}`)), 2), [b('Skip', 'e:skipnote'), b('✖ Cancel', 'x')]]);
+    }
+    if (!d.category) {
+      this.st.await = null; await this.save();
+      return this.say(`${this.expHeadline()}\nWhich category?`, [...rows(EXPENSE_CATEGORIES.map((c, i) => b(`${CAT_ICON[c]} ${c}`, `ec:${i}`)), 2), [b('✖ Cancel', 'x')]]);
+    }
+    return this.expConfirm();
+  }
+
+  expHeadline() {
+    const d = this.st.d;
+    return `💸 <b>${d.amount ? inr2(d.amount) : '₹ ?'}</b>${d.payee ? ` to <b>${esc(d.payee)}</b>` : ''} · ${fmtDay(d.date)}`;
+  }
+
+  async expConfirm() {
+    const d = this.st.d;
+    this.st.await = null; this.st.confirm = true; await this.save();
+    const bank = d.method !== 'Cash';
+    const lines = [
+      `💸 <b>${inr2(d.amount)}</b> · ${bank ? '🏦 Bank / UPI' : '💵 Cash'}`,
+      d.payee ? `To: <b>${esc(d.payee)}</b>` : '',
+      d.note ? `For: ${esc(d.note)}` : '',
+      `Category: ${CAT_ICON[d.category] || ''} <b>${esc(d.category)}</b>${d.learned ? ' <i>(same as last time)</i>' : ''}`,
+      `Date: ${fmtDay(d.date)}${d.ref ? ` · UTR ${esc(d.ref)}` : ''}`,
+      d.file_id ? '📎 Screenshot will be attached' : '',
+    ].filter(Boolean);
+    return this.say(lines.join('\n'), [
+      [b('✅ Save', 'e:save')],
+      [b('🏷 Category', 'e:cat'), b('✏️ Amount', 'e:amt')],
+      [b('📝 Note', 'e:note'), b('📅 Date', 'e:date')],
+      [b(bank ? '💵 It was cash' : '🏦 It was bank/UPI', 'e:method'), b('✖ Cancel', 'x')],
+    ]);
+  }
+
+  async expTyped(a: string, text: string) {
+    const d = this.st.d;
+    const t = text.trim();
+    if (a === 'exp_shot' || a === 'exp_amount') {
+      const te = parseTypedExpense(t) || parseTypedExpense('exp ' + t);
+      if (!te) return this.say('Type the amount as a number, e.g. <code>1250</code>, or tap Cancel.', [[b('✖ Cancel', 'x')]]);
+      d.amount = te.amount;
+      if (te.note) { d.note = te.note; d.category = null; }
+      if (a === 'exp_shot') { d.method = te.method; d.src = 'typed'; }
+      else if (/\b(cash|nakad)\b/i.test(t)) d.method = 'Cash';
+      this.st.await = null;
+      return d.confirmed ? this.expConfirm() : this.expNext();
+    }
+    if (a === 'exp_note') {
+      d.note = t.slice(0, 200);
+      const g = guessCategory(t);
+      if (g) { d.category = g; d.learned = false; }
+      this.st.await = null;
+      return d.confirmed ? this.expConfirm() : this.expNext();
+    }
+    if (a === 'exp_date') {
+      const day = parsePastDate(t, this.now());
+      if (!day) return this.say('I couldn\'t read that date. Try <code>today</code>, <code>yesterday</code> or <code>8 dec</code>.', [[b('✖ Cancel', 'x')]]);
+      d.date = day; this.st.await = null;
+      return this.expConfirm();
+    }
+    if (a === 'exp_bill') { await this.reset(); return this.say('OK, no bill.', this.menuButtons()); }
+    return this.onFreeText(text);
+  }
+
+  async expButton(k: string, v: string) {
+    const d = this.st.d || {};
+    if (k === 'ec') { d.category = EXPENSE_CATEGORIES[Number(v)] || 'Miscellaneous'; d.learned = false; d.askedNote = true; this.st.await = null; return this.expConfirm(); }
+    if (k !== 'e') return;
+    if (v === 'dupok' || v === 'warnok') return this.expNext();
+    if (v === 'skipnote') { this.st.await = null; return this.expNext(); }
+    d.confirmed = true;
+    if (v === 'cat') { await this.save(); return this.say('Which category?', [...rows(EXPENSE_CATEGORIES.map((c, i) => b(`${CAT_ICON[c]} ${c}`, `ec:${i}`)), 2), [b('✖ Cancel', 'x')]]); }
+    if (v === 'amt') { this.st.await = 'exp_amount'; await this.save(); return this.say('Type the correct amount:', [[b('✖ Cancel', 'x')]]); }
+    if (v === 'note') { this.st.await = 'exp_note'; await this.save(); return this.say('Type what it was for:', [[b('✖ Cancel', 'x')]]); }
+    if (v === 'date') {
+      this.st.await = 'exp_date'; await this.save();
+      return this.say('Which day? Tap or type, e.g. <code>8 dec</code>', [[b('Today', `e:d0`), b('Yesterday', `e:d1`)], [b('✖ Cancel', 'x')]]);
+    }
+    if (v === 'd0' || v === 'd1') { const t = new Date(this.now()); t.setDate(t.getDate() - Number(v[1])); d.date = iso(t); return this.expConfirm(); }
+    if (v === 'method') { d.method = d.method === 'Cash' ? 'UPI' : 'Cash'; return this.expConfirm(); }
+    if (v === 'save') return this.expSave();
+    if (v === 'nobill') { await this.reset(); return this.say('👍 Done.', this.menuButtons()); }
+    if (v === 'undo') return this.expUndo();
+  }
+
+  async bizId() {
+    const { data } = await this.ctx.acc.from('integration_settings').select('ops_business_id').eq('id', 1).maybeSingle();
+    if (data?.ops_business_id) return data.ops_business_id;
+    const { data: bz } = await this.ctx.acc.from('businesses').select('id').order('created_at').limit(1);
+    return bz?.[0]?.id || 'unknown';
+  }
+
+  async upload(fileId: string, folder: string, ext: string) {
+    const file = await this.ctx.download(fileId);
+    const biz = await this.bizId();
+    const path = `${biz}/${folder}/${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+    const type = ext === 'pdf' ? 'application/pdf' : ext === 'png' ? 'image/png' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+    const { error } = await this.ctx.acc.storage.from('expense-attachments').upload(path, file.bytes, { contentType: type, upsert: false });
+    if (error) throw new Error(`Couldn't store the file: ${error.message}`);
+    return path;
+  }
+
+  async expSave() {
+    const d = this.st.d;
+    if (!d?.amount) return this.say('That entry has expired.', this.menuButtons());
+    let attachment_path = null;
+    if (d.file_id) {
+      try { attachment_path = await this.upload(d.file_id, 'telegram', d.ext || 'jpg'); }
+      catch (e: any) { await this.say(`⚠️ ${esc(e.message)} Saving the expense without it.`); }
+    }
+    const { data: r, error } = await this.ctx.acc.rpc('bot_save_expense', { p: {
+      amount: d.amount, category: d.category || 'Miscellaneous', description: d.note || '', expense_date: d.date,
+      method: d.method === 'Cash' ? 'Cash' : 'UPI', reference: d.ref || '', payee: d.payee || '',
+      attachment_path, attachment_name: attachment_path ? (d.fname || 'screenshot.jpg') : '', logged_by: this.user.name, tg_file_uid: d.file_uid || '',
+    } });
+    if (error) throw new Error(error.message);
+    this.st = { flow: 'exp', await: 'exp_bill', d: { id: r.id } };
+    await this.save();
+    return this.say(`✅ <b>Saved</b> · ${inr2(d.amount)} · ${CAT_ICON[d.category] || ''} ${esc(d.category)}${d.payee ? ` · ${esc(d.payee)}` : ''} · ${fmtDay(d.date)}\n<i>It's in the invoice ERP under Expenses${r.journal_posted ? ' and the books' : ''}.</i>${r.journal_posted ? '' : '\n⚠️ Journal entry not posted (an account is missing in the Chart of Accounts). Post it later from Journal Health.'}\n\n🧾 <b>Got a bill for this?</b> Send a photo or PDF of it now.`,
+      [[b('No bill', 'e:nobill'), b('↩️ Undo', 'e:undo')]]);
+  }
+
+  async expSaveBill(f: any) {
+    const id = this.st.d?.id;
+    const path = await this.upload(f.file_id, 'bills', f.ext);
+    const { error } = await this.ctx.acc.from('expenses').update({ bill_path: path, bill_name: f.name }).eq('id', id);
+    if (error) throw new Error(error.message);
+    await this.reset();
+    return this.say('🧾 Bill saved with the expense.', this.menuButtons());
+  }
+
+  async expUndo() {
+    const id = this.st.d?.id;
+    const { data, error } = await this.ctx.acc.rpc('bot_delete_expense', { p_id: id });
+    await this.reset();
+    if (error) return this.say(`⚠️ ${esc(error.message)}`, this.menuButtons());
+    const files = [data?.attachment_path, data?.bill_path].filter(Boolean);
+    if (files.length) await this.ctx.acc.storage.from('expense-attachments').remove(files).catch(() => {});
+    return this.say('↩️ Removed. Nothing was saved.', this.menuButtons());
+  }
+
+  async expSummary() {
+    if (!this.isStaff()) return this.say('Only the admin, partners and floor managers can see expenses.', this.menuButtons());
+    await this.reset();
+    const { data: s, error } = await this.ctx.acc.rpc('bot_expense_summary', { p_today: iso(this.now()) });
+    if (error) throw new Error(error.message);
+    const month = this.now().toLocaleDateString('en-IN', { month: 'long' });
+    const cats = (s.by_category || []).map((c: any) => `${CAT_ICON[c.category] || '•'} ${esc(c.category)}: ${inr(c.total)}`).join('\n');
+    const ppl = (s.by_person || []).map((p: any) => `${esc(p.name)}: ${inr(p.total)}`).join(' · ');
+    const last = (s.last || []).map((e: any) => `• ${fmtDay(e.expense_date)} ${inr(e.amount)} ${esc(e.description || e.payee || e.category)}${e.logged_by ? ` <i>(${esc(e.logged_by)})</i>` : ''}`).join('\n');
+    return this.say(`📊 <b>Spent</b>\nToday: <b>${inr(s.today)}</b> (${s.today_count} entr${s.today_count === 1 ? 'y' : 'ies'})\n${month}: <b>${inr(s.month)}</b>${cats ? `\n\n${cats}` : ''}${ppl ? `\n\n👤 ${ppl}` : ''}${last ? `\n\n<b>Latest</b>\n${last}` : ''}`, [[b('💸 Add expense', 'm:exp'), b('🏠 Menu', 'menu')]]);
   }
 
   // ══ CONNECT ══════════════════════════════════════════════════════════════

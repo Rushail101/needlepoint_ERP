@@ -1,5 +1,7 @@
 // Telegram bot webhook. Deploy:  supabase functions deploy ops-telegram-bot --no-verify-jwt
 // Secrets: NP_TELEGRAM_BOT_TOKEN (same bot as the alerts), NP_TG_WEBHOOK_SECRET (any long random text).
+// Optional: OCR_SPACE_API_KEY (free key from ocr.space/ocrapi) so payment screenshots are read
+// automatically. Without it the bot still saves screenshots and just asks for the amount.
 // One-time setup: open  https://<project-ref>.supabase.co/functions/v1/ops-telegram-bot?setup=<NP_TG_WEBHOOK_SECRET>
 // in a browser. That points Telegram at this function and saves the bot's username for the app.
 import { createClient } from 'npm:@supabase/supabase-js@2';
@@ -10,6 +12,7 @@ const TOKEN = Deno.env.get('NP_TELEGRAM_BOT_TOKEN') ?? '';
 const SECRET = Deno.env.get('NP_TG_WEBHOOK_SECRET') ?? '';
 const SB_URL = Deno.env.get('SUPABASE_URL')!;
 const SB_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
+const OCR_KEY = Deno.env.get('OCR_SPACE_API_KEY') ?? '';
 
 const db = createClient(SB_URL, SB_KEY, { db: { schema: 'ops' }, auth: { persistSession: false } });
 const acc = createClient(SB_URL, SB_KEY, { db: { schema: 'accounts_erp' }, auth: { persistSession: false } });
@@ -21,6 +24,37 @@ async function tg(method: string, body: unknown) {
   const j = await r.json().catch(() => ({}));
   if (!j.ok) console.warn(`telegram ${method} failed`, j.description);
   return j;
+}
+
+// Download a file someone sent the bot (photos, PDFs). Telegram allows up to 20 MB.
+async function download(fileId: string) {
+  const f = await tg('getFile', { file_id: fileId });
+  const path = f?.result?.file_path;
+  if (!path) throw new Error('Telegram did not return the file');
+  const r = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${path}`);
+  if (!r.ok) throw new Error(`Download failed (${r.status})`);
+  return { bytes: new Uint8Array(await r.arrayBuffer()), path };
+}
+
+// Read the text on a screenshot with OCR.space (free: 25,000 a month, files up to 1 MB).
+async function ocr(bytes: Uint8Array, filename: string): Promise<string | null> {
+  if (!OCR_KEY) return null;
+  const ext = (filename.split('.').pop() || 'jpg').toUpperCase();
+  const form = new FormData();
+  form.append('file', new Blob([bytes]), filename);
+  form.append('filetype', ext === 'JPEG' ? 'JPG' : ext);
+  form.append('language', 'eng');
+  form.append('OCREngine', '2');
+  form.append('scale', 'true');
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 20000);
+  try {
+    const r = await fetch('https://api.ocr.space/parse/image', { method: 'POST', headers: { apikey: OCR_KEY }, body: form, signal: ctl.signal });
+    const j = await r.json().catch(() => null);
+    if (!j || j.IsErroredOnProcessing) { console.warn('ocr error', j?.ErrorMessage); return null; }
+    return (j.ParsedResults || []).map((p: any) => p.ParsedText || '').join('\n').trim() || null;
+  } catch (e) { console.warn('ocr failed', e); return null; }
+  finally { clearTimeout(timer); }
 }
 
 const page = (title: string, text: string, ok = true) => new Response(
@@ -45,6 +79,8 @@ Deno.serve(async (req) => {
       { command: 'menu', description: 'What can I do?' },
       { command: 'log', description: 'Log work' },
       { command: 'order', description: 'New order' },
+      { command: 'expense', description: 'Log an expense (or just send a payment screenshot)' },
+      { command: 'spent', description: 'Expenses today and this month' },
       { command: 'cancel', description: 'Cancel what I was doing' },
     ] });
     return page('Bot connected', `@${username} now answers messages. Each person connects from the Needle Point app → <b>📲 Telegram</b>.`);
@@ -62,6 +98,6 @@ Deno.serve(async (req) => {
     if (/^\/order(@\w+)?$/i.test(text.trim())) update.callback_query = { id: '0', from: update.message.from, message: { chat: update.message.chat }, data: 'm:order' };
     if (update.callback_query) delete update.message;
   }
-  await handleUpdate(update, { db, acc, tg, alert: (t: string) => sendTelegram(t, 'HTML') });
+  await handleUpdate(update, { db, acc, tg, download, ocr, alert: (t: string) => sendTelegram(t, 'HTML') });
   return new Response('ok');
 });
