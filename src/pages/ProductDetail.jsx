@@ -125,6 +125,8 @@ export default function ProductDetail() {
 
           <div className="flex flex-wrap items-center gap-2 self-start sm:self-center">
             {canEdit && <Btn onClick={() => setModal('edit')}>✎ Edit</Btn>}
+            {canEdit && !isClient && product.status === 'sampling' && <Btn tone="green" onClick={() => navigate(`/orders/new?convert=${product.id}`)}>🏭 Convert to production</Btn>}
+            {canEdit && !isClient && product.status !== 'sampling' && <Btn onClick={() => navigate(`/orders/new?repeat=${product.id}`)}>🔁 Repeat</Btn>}
             {!isClient && <Btn tone="green" onClick={() => setModal('ship')}>🚚 Dispatches</Btn>}
             {canLog && <Btn tone="brand" onClick={() => setModal('log')}>+ Log work</Btn>}
             {!isClient && <Btn onClick={() => setModal('job')}>🏷 Job card</Btn>}
