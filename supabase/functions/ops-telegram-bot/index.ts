@@ -6,6 +6,7 @@
 // in a browser. That points Telegram at this function and saves the bot's username for the app.
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import { handleUpdate } from './bot.ts';
+import * as pdfLib from 'npm:pdf-lib@1.17.1';
 import { sendTelegram } from '../_shared.ts';
 
 const TOKEN = Deno.env.get('NP_TELEGRAM_BOT_TOKEN') ?? '';
@@ -16,6 +17,18 @@ const OCR_KEY = Deno.env.get('OCR_SPACE_API_KEY') ?? '';
 
 const db = createClient(SB_URL, SB_KEY, { db: { schema: 'ops' }, auth: { persistSession: false } });
 const acc = createClient(SB_URL, SB_KEY, { db: { schema: 'accounts_erp' }, auth: { persistSession: false } });
+
+// Send a file (e.g. a proforma PDF) into a chat.
+async function sendDocument(chatId: number | string, bytes: Uint8Array, filename: string, caption = '') {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('document', new Blob([bytes], { type: 'application/pdf' }), filename);
+  if (caption) { form.append('caption', caption); form.append('parse_mode', 'HTML'); }
+  const r = await fetch(`https://api.telegram.org/bot${TOKEN}/sendDocument`, { method: 'POST', body: form });
+  const j = await r.json().catch(() => null);
+  if (!j?.ok) throw new Error(j?.description || `sendDocument failed (${r.status})`);
+  return j;
+}
 
 async function tg(method: string, body: unknown) {
   const r = await fetch(`https://api.telegram.org/bot${TOKEN}/${method}`, {
@@ -98,6 +111,6 @@ Deno.serve(async (req) => {
     if (/^\/order(@\w+)?$/i.test(text.trim())) update.callback_query = { id: '0', from: update.message.from, message: { chat: update.message.chat }, data: 'm:order' };
     if (update.callback_query) delete update.message;
   }
-  await handleUpdate(update, { db, acc, tg, download, ocr, alert: (t: string) => sendTelegram(t, 'HTML') });
+  await handleUpdate(update, { db, acc, tg, download, ocr, sendDocument, pdfLib, alert: (t: string) => sendTelegram(t, 'HTML') });
   return new Response('ok');
 });

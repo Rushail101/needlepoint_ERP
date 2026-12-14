@@ -99,6 +99,18 @@ export default function ProductDetail() {
     <div className="space-y-4">
       <Link to="/orders" className="text-brand-500 hover:text-brand-400 text-sm font-semibold inline-flex items-center gap-1">← Back to Orders</Link>
 
+      {product.client_request && (
+        <div className="bg-brand-950/40 border border-brand-900/70 rounded-2xl px-4 py-3 text-sm text-gray-200 flex flex-wrap items-center justify-between gap-2">
+          <span>{isClient ? '⏳ Sent to Needle Point: waiting for them to confirm.' : `🤝 ${product.brands?.name || 'The brand'} placed this from their portal. It starts once you accept.`}</span>
+          {!isClient && canEdit && (
+            <button type="button" onClick={async () => {
+              const { error } = await supabase.from('products').update({ client_request: false }).eq('id', product.id)
+              if (error) { toast(error.message, 'error'); return }
+              toast('Accepted', 'success'); loadProduct()
+            }} className="bg-emerald-700 hover:bg-emerald-600 text-white rounded-lg px-3 py-1.5 text-xs font-bold">✅ Accept</button>
+          )}
+        </div>
+      )}
       <div className="bg-gray-900 border border-gray-800 rounded-2xl p-4 sm:p-5">
         <div className="flex flex-col sm:flex-row gap-4 sm:items-center justify-between">
           <div className="flex gap-3.5 items-center min-w-0">
@@ -127,6 +139,7 @@ export default function ProductDetail() {
             {canEdit && <Btn onClick={() => setModal('edit')}>✎ Edit</Btn>}
             {canEdit && !isClient && product.status === 'sampling' && <Btn tone="green" onClick={() => navigate(`/orders/new?convert=${product.id}`)}>🏭 Convert to production</Btn>}
             {canEdit && !isClient && product.status !== 'sampling' && <Btn onClick={() => navigate(`/orders/new?repeat=${product.id}`)}>🔁 Repeat</Btn>}
+            {isClient && product.status !== 'sampling' && <Btn tone="brand" onClick={() => navigate(`/orders/new?repeat=${product.id}`)}>🔁 Reorder</Btn>}
             {!isClient && <Btn tone="green" onClick={() => setModal('ship')}>🚚 Dispatches</Btn>}
             {canLog && <Btn tone="brand" onClick={() => setModal('log')}>+ Log work</Btn>}
             {!isClient && <Btn onClick={() => setModal('job')}>🏷 Job card</Btn>}

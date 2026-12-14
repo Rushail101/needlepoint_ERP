@@ -10,6 +10,27 @@
 // ctx.tg(method, body) calls the Telegram Bot API; ctx.alert(text) posts to the team group.
 // ctx.download(file_id) → { bytes, path };  ctx.ocr(bytes, filename) → screenshot text or null.
 import { EXPENSE_CATEGORIES, CAT_ICON, guessCategory, parseTypedExpense, readReceipt } from './expense.ts';
+import { buildProformaPdf } from './proformaPdf.ts';
+
+// A size spread from past orders, and splitting a total by it (same rule as the app's New order).
+const SIZE_RANK = ['XXS', 'XS', 'S', 'M', 'L', 'XL', '2XL', 'XXL', '3XL', 'XXXL', '4XL', '5XL'];
+const srank = (l: string) => { const i = SIZE_RANK.indexOf(l.toUpperCase()); return i < 0 ? 99 : i; };
+export function ratioOf(rows: any[] = []): Record<string, number> {
+  const r: Record<string, number> = {};
+  for (const x of rows) { const l = String(x.size_label || '').trim().toUpperCase(), q = Number(x.quantity) || 0; if (l && l !== 'MIXED' && l !== 'FREE' && q > 0) r[l] = (r[l] || 0) + q; }
+  return r;
+}
+export function splitTotal(total: number, ratio: Record<string, number>): Record<string, number> {
+  const labels = Object.keys(ratio || {}).filter(k => ratio[k] > 0).sort((a, z) => srank(a) - srank(z) || a.localeCompare(z));
+  const sum = labels.reduce((s, k) => s + ratio[k], 0), t = Math.round(total);
+  if (!sum || !t) return {};
+  const out = labels.map(k => { const e = t * ratio[k] / sum; return { k, q: Math.floor(e), rem: e - Math.floor(e) }; });
+  let left = t - out.reduce((s, x) => s + x.q, 0);
+  [...out].sort((a, z) => z.rem - a.rem).forEach(x => { if (left > 0) { x.q++; left--; } });
+  return Object.fromEntries(out.filter(x => x.q > 0).map(x => [x.k, x.q]));
+}
+const ratioText = (r: Record<string, number>) => Object.keys(r).sort((a, z) => srank(a) - srank(z)).join(' · ');
+
 
 // ── shared tables (same as the app) ───────────────────────────────────────
 export const WORK_TYPES = [
@@ -655,20 +676,35 @@ class Bot {
       return this.say('➕ <b>New order</b>\nWhich brand? <i>(or type the name)</i>', [...rows(shown.slice(0, 10).map((x: any, i: number) => b(x.name, `b:${i}`)), 2), [b('✖ Cancel', 'x')]]);
     }
     if (d.po === undefined) {
-      let next: string | null = null;
-      try { const { data } = await this.ctx.acc.rpc('next_proforma_number'); next = data || null; } catch (_) { next = null; }
-      this.st.nextPo = next; this.st.await = 'po'; await this.save();
-      return this.say(`<b>${esc(d.brandName)}</b>: PO number?${next ? ` Tap to use the next proforma number (the proforma will get the same number), or type the client's PO.` : ' Type it, or tap Skip.'}`,
-        [...(next ? [[b(`Use ${next}`, 'po:use')]] : []), [b('Skip (no PO)', 'po:skip')], [b('✖ Cancel', 'x')]]);
+      // PO = the next proforma number, like the app; change it on the summary if the client has their own PO
+      try { const { data } = await this.ctx.acc.rpc('next_proforma_number'); d.po = data || null; } catch (_) { d.po = null; }
+      await this.orderBrandHistory();
     }
     const cur = d.cur;
     if (!cur) {
-      const { data: gs } = await this.db.from('garments').select('id,name,style_code,default_price_per_piece,cover_photo_url').eq('brand_id', d.brand).order('name').limit(12);
-      this.st.cat = (gs || []).map((g: any) => g.id); this.st.await = 'gname'; await this.save();
-      return this.say(`Garment ${d.items.length + 1}: which style? Tap one from the catalog, or type a new garment name.`,
-        [...rows((gs || []).map((g: any, i: number) => b(`${g.name}${g.style_code ? ` (${g.style_code})` : ''}`.slice(0, 40), `ga:${i}`)), 1), [b('✖ Cancel', 'x')]]);
+      // recent styles first (from past orders: last quantity, price and sizes), then the rest of the catalog
+      const { data: past } = await this.db.from('products').select('id,name,style_code,garment_id,price_per_piece,gst_rate,cover_photo_url,tech_pack_url,status,product_sizes(size_label,quantity)')
+        .eq('brand_id', d.brand).neq('status', 'sampling').order('created_at', { ascending: false }).limit(40);
+      // samples already turned into production orders aren't styles to repeat
+      const { data: conv } = await this.db.from('products').select('converted_from').eq('brand_id', d.brand).not('converted_from', 'is', null);
+      const wasSample = new Set((conv || []).map((x: any) => x.converted_from));
+      const seen = new Set<string>(), recent: any[] = [];
+      for (const p of past || []) {
+        if (wasSample.has(p.id)) continue; const k = p.name.trim().toLowerCase(); if (!seen.has(k)) { seen.add(k); recent.push(p); } if (recent.length >= 6) break; }
+      const { data: gs } = await this.db.from('garments').select('id,name,style_code,default_price_per_piece,cover_photo_url').eq('brand_id', d.brand).order('name').limit(20);
+      const cat = (gs || []).filter((g: any) => !seen.has(g.name.trim().toLowerCase())).slice(0, 6);
+      this.st.recent = recent.map((p: any) => p.id); this.st.cat = cat.map((g: any) => g.id); this.st.await = 'gname'; await this.save();
+      const qtyOf = (p: any) => (p.product_sizes || []).reduce((a: number, z: any) => a + (Number(z.quantity) || 0), 0);
+      return this.say(`<b>${esc(d.brandName)}</b>: which style?${d.items.length ? ` <i>(garment ${d.items.length + 1})</i>` : ''}\nRecent first. Or type a new style name.`,
+        [...rows(recent.map((p: any, i: number) => b(`🔁 ${p.name}${qtyOf(p) ? ` · ${qtyOf(p)} pcs` : ''}${p.price_per_piece ? ` @ ₹${Number(p.price_per_piece)}` : ''}`.slice(0, 60), `rs:${i}`)), 1),
+         ...rows(cat.map((g: any, i: number) => b(`${g.name}${g.style_code ? ` (${g.style_code})` : ''}`.slice(0, 40), `ga:${i}`)), 2),
+         [b('✖ Cancel', 'x')]]);
     }
-    if (!cur.sizes) { this.st.await = 'gsizes'; await this.save(); return this.say(`<b>${esc(cur.name)}</b>: sizes and quantities?\nType like <code>S20 M30 L10</code> (or just <code>50</code> for one size).`, [[b('✖ Cancel', 'x')]]); }
+    if (!cur.sizes) {
+      this.st.await = 'gsizes'; await this.save();
+      const r = cur.ratio && Object.keys(cur.ratio).length ? cur.ratio : this.st.brandRatio;
+      return this.say(`<b>${esc(cur.name)}</b>: how many?\nType the sizes like <code>m60 l100 xl80</code>${r && Object.keys(r).length ? `, or just the total like <code>240</code> (split ${cur.ratio ? 'like last time' : 'by this brand’s usual sizes'}: ${ratioText(r)})` : `, or just a number like <code>50</code>`}.`, [[b('✖ Cancel', 'x')]]);
+    }
     if (cur.rate == null) {
       this.st.await = 'grate'; await this.save();
       return this.say('Rate per piece, before GST? Type the amount.', [...(cur.defaultRate ? [[b(`₹${cur.defaultRate} (catalog)`, `rt:${cur.defaultRate}`)]] : []), [b('✖ Cancel', 'x')]]);
@@ -679,10 +715,26 @@ class Bot {
       return this.say(`GST rate? (₹${cur.rate}/pc → usually ${sug}%)`, [[b(`${sug}% ✓`, `gst:${sug}`), b(`${sug === 5 ? 18 : 5}%`, `gst:${sug === 5 ? 18 : 5}`)], [b('✖ Cancel', 'x')]]);
     }
     if (!cur.added) {
-      d.items.push({ ...cur, added: true }); d.cur = null; this.st.await = null; await this.save();
-      return this.say(`Added <b>${esc(cur.name)}</b>: ${sizesText(cur.sizes)} @ ${inr(cur.rate)} + ${cur.gst}%.\nAnother garment in this order?`,
-        [[b('➕ Another garment', 'more'), b('Next ▸', 'next')], [b('✖ Cancel', 'x')]]);
+      d.items.push({ ...cur, added: true }); d.cur = null; this.st.await = null;
+      if (d.due === undefined) d.due = this.st.autoDue || null;
+      await this.save();
+      return this.orderConfirm();
     }
+  }
+
+  // The brand's usual sizes and lead time, from its past orders (for splitting totals and the delivery date).
+  async orderBrandHistory() {
+    const d = this.st.d;
+    const { data: ps } = await this.db.from('products').select('due_date,created_at,status,product_sizes(size_label,quantity)')
+      .eq('brand_id', d.brand).neq('status', 'sampling').order('created_at', { ascending: false }).limit(40);
+    this.st.brandRatio = ratioOf((ps || []).flatMap((p: any) => p.product_sizes || []));
+    const days = (ps || []).filter((p: any) => p.due_date && p.created_at)
+      .map((p: any) => Math.round((new Date(p.due_date + 'T00:00:00').getTime() - new Date(String(p.created_at).slice(0, 10) + 'T00:00:00').getTime()) / 86400000))
+      .filter((n: number) => n > 0 && n < 180).sort((a: number, z: number) => a - z);
+    let lead = days.length ? days[Math.floor(days.length / 2)] : null;
+    if (!lead) { const { data: s } = await this.db.from('ops_settings').select('value').eq('key', 'default_lead_days').maybeSingle(); lead = Number(s?.value ?? 21) || 21; }
+    const t = this.now(); t.setDate(t.getDate() + lead);
+    this.st.autoDue = iso(t); this.st.lead = lead;
   }
 
   async orderDue() {
@@ -712,27 +764,45 @@ class Bot {
     });
     const total = d.items.reduce((s: number, it: any) => s + Math.round(Object.values(it.sizes as Record<string, number>).reduce((a, c) => a + c, 0) * it.rate * (1 + it.gst / 100)), 0);
     this.st.await = null; this.st.confirm = true; this.st.linked = linked; await this.save();
-    const kb = linked
-      ? [[b('✅ Create + proforma', 'ok:pf')], [b('✅ Create order only', 'ok')], [b('✖ Cancel', 'x')]]
-      : [[b('✅ Create order', 'ok')], [b('✖ Cancel', 'x')]];
-    return this.say(`New order for <b>${esc(d.brandName)}</b>${d.po ? ` · PO <b>${esc(d.po)}</b>` : ''}\n${lines.join('\n')}\nDelivery: ${d.due ? fmtDay(d.due) : 'not set'}\n<b>Total ${inr(total)}</b> incl. GST${linked ? '' : '\n<i>(No proforma option: this brand isn\'t linked to a client in Accounts yet.)</i>'}`, kb);
+    const kb = [
+      ...(linked ? [[b('✅ Create + proforma PDF', 'ok:pf')], [b('✅ Create order only', 'ok')]] : [[b('✅ Create order', 'ok')]]),
+      [b('➕ Another garment', 'more'), b('📅 Date', 'next')],
+      [b('🔢 PO', 'po:edit'), b('✖ Cancel', 'x')],
+    ];
+    return this.say(`New order for <b>${esc(d.brandName)}</b>${d.po ? ` · PO <b>${esc(d.po)}</b>` : ''}\n${lines.join('\n')}\nDelivery: ${d.due ? fmtDay(d.due) : 'not set'}${d.due && this.st.lead && d.due === this.st.autoDue ? ` <i>(usual ${this.st.lead} days)</i>` : ''}\n<b>Total ${inr(total)}</b> incl. GST${linked ? '' : '\n<i>(No proforma option: this brand isn\'t linked to a client in Accounts yet.)</i>'}`, kb);
   }
 
   async orderButton(k: string, v: string) {
     const d = this.st.d;
     if (k === 'b') { const id = this.st.opts?.[Number(v)]; if (!id) return this.orderNext(); const { data: br } = await this.db.from('brands').select('id,name').eq('id', id).maybeSingle(); d.brand = br.id; d.brandName = br.name; return this.orderNext(); }
-    if (k === 'po') { d.po = v === 'use' ? this.st.nextPo || null : null; return this.orderNext(); }
+    if (k === 'po') {
+      if (v === 'edit') { this.st.await = 'po'; this.st.confirm = false; await this.save(); return this.say(`PO number? Type the client's PO${d.po ? `, or keep <b>${esc(d.po)}</b>` : ''}.`, [...(d.po ? [[b(`Keep ${d.po}`, 'po:keep')]] : []), [b('No PO', 'po:skip')]]); }
+      if (v === 'keep') return this.orderConfirm();
+      d.po = v === 'use' ? this.st.nextPo || null : null;
+      return d.items?.length && !d.cur ? this.orderConfirm() : this.orderNext();
+    }
+    if (k === 'rs') {   // a recent style: copy name, photo, price, GST and its size spread
+      const id = this.st.recent?.[Number(v)];
+      const { data: p } = await this.db.from('products').select('*, product_sizes(size_label,quantity)').eq('id', id).maybeSingle();
+      if (!p) return this.orderNext();
+      d.cur = { name: p.name, style_code: p.style_code || null, garment_id: p.garment_id || null, cover: p.cover_photo_url || null, tech: p.tech_pack_url || null,
+        defaultRate: p.price_per_piece ? Number(p.price_per_piece) : null, rate: p.price_per_piece ? Number(p.price_per_piece) : null,
+        gst: p.price_per_piece ? Number(p.gst_rate ?? 5) : null, ratio: ratioOf(p.product_sizes), fromLast: true };
+      return this.orderNext();
+    }
     if (k === 'ga') {
       const id = this.st.cat?.[Number(v)];
       const { data: g } = await this.db.from('garments').select('*').eq('id', id).maybeSingle();
       if (!g) return this.orderNext();
-      d.cur = { name: g.name, style_code: g.style_code || null, garment_id: g.id, cover: g.cover_photo_url || null, tech: g.tech_pack_url || null, defaultRate: g.default_price_per_piece ? Number(g.default_price_per_piece) : null };
+      const rate = g.default_price_per_piece ? Number(g.default_price_per_piece) : null;
+      d.cur = { name: g.name, style_code: g.style_code || null, garment_id: g.id, cover: g.cover_photo_url || null, tech: g.tech_pack_url || null, defaultRate: rate,
+        rate, gst: rate ? (rate > 2500 ? 18 : 5) : null };
       return this.orderNext();
     }
     if (k === 'rt') { d.cur.rate = Number(v); return this.orderNext(); }
     if (k === 'gst') { d.cur.gst = Number(v); return this.orderNext(); }
     if (k === 'more') return this.orderNext();
-    if (k === 'next') return this.orderDue();
+    if (k === 'next') { this.st.confirm = false; return this.orderDue(); }
     if (k === 'due') { d.due = v === 'none' ? null : v; return this.orderConfirm(); }
     if (k === 'ok') return this.orderSave(v === 'pf');
   }
@@ -748,9 +818,15 @@ class Bot {
       if (!hits.length) await this.say(`No brand called “${esc(text)}”. Add new brands in the app (Brands), then come back.`);
       return this.orderNext();
     }
-    if (a === 'po') { d.po = text.trim().toUpperCase().slice(0, 40); return this.orderNext(); }
+    if (a === 'po') { d.po = text.trim().toUpperCase().slice(0, 40); return d.items?.length && !d.cur ? this.orderConfirm() : this.orderNext(); }
     if (a === 'gname') { d.cur = { name: text.trim().slice(0, 80), style_code: null, garment_id: null, cover: null, tech: null, defaultRate: null }; return this.orderNext(); }
-    if (a === 'gsizes') { const s = parseSizeList(text); if (!s) return this.say('Type like <code>S20 M30 L10</code>, or a number like <code>50</code>.'); d.cur.sizes = s; return this.orderNext(); }
+    if (a === 'gsizes') {
+      let s = parseSizeList(text);
+      if (!s) return this.say('Type like <code>m60 l100 xl80</code>, or a total like <code>240</code>.');
+      const r = d.cur.ratio && Object.keys(d.cur.ratio).length ? d.cur.ratio : this.st.brandRatio;
+      if (s.FREE && Object.keys(s).length === 1 && r && Object.keys(r).length) { const sp = splitTotal(s.FREE, r); if (Object.keys(sp).length) s = sp; }
+      d.cur.sizes = s; return this.orderNext();
+    }
     if (a === 'grate') { const n = text.replace(/[,₹\s]/g, '').match(/\d+(\.\d+)?/); if (!n) return this.say('Please type the rate, e.g. <code>450</code>.'); d.cur.rate = Number(n[0]); return this.orderNext(); }
     if (a === 'due') { const dt = parseDate(text, this.now()); if (!dt) return this.say('I couldn\'t read that date. Try <code>25/12</code> or <code>25 dec</code>.'); d.due = dt; return this.orderConfirm(); }
     return this.onFreeText(text);
@@ -780,13 +856,28 @@ class Bot {
     if (withProforma) {
       for (const key of keys) {
         const { data: pf, error } = await this.ctx.acc.rpc('create_order_proforma', { p_order_key: key });
-        pfText += error ? `\n⚠️ Proforma not made: ${esc(error.message)}` : `\n📋 Proforma <b>${esc(pf.number)}</b> made: ${inr(pf.total)}. Download it from the order in the app, or in Accounts.`;
+        if (error) { pfText += `\n⚠️ Proforma not made: ${esc(error.message)}`; continue; }
+        const sent = await this.sendProformaPdf(pf.id, pf.number, pf.total);
+        pfText += sent ? `\n📋 Proforma <b>${esc(pf.number)}</b> (${inr(pf.total)}): PDF above 👆 Forward it to the brand.`
+                       : `\n📋 Proforma <b>${esc(pf.number)}</b> made: ${inr(pf.total)}. (Couldn't attach the PDF here; download it from the order in the app.)`;
       }
     }
     const total = made.reduce((s: number, p: any) => s + Number(p.total_amount || 0), 0);
     await this.reset();
     await this.alert(`🆕 <b>New order</b> (via Telegram, ${esc(this.user.name)})\n<b>${esc(d.brandName)}</b>${d.po ? ` · PO ${esc(d.po)}` : ''}\n${d.items.map((it: any) => `• ${esc(it.name)}: ${esc(sizesText(it.sizes))}`).join('\n')}${d.due ? `\nDelivery by ${fmtDay(d.due)}` : ''}`);
     return this.say(`✅ Order created for <b>${esc(d.brandName)}</b>: ${made.length} garment${made.length > 1 ? 's' : ''}, ${inr(total)} incl. GST.${pfText}`, [[b('➕ Another order', 'm:order'), b('🏠 Menu', 'menu')]]);
+  }
+
+  // The proforma as a PDF, sent into this chat (needs pdf-lib and sendDocument from index.ts).
+  async sendProformaPdf(invoiceId: string, number: string, total: number): Promise<boolean> {
+    if (!this.ctx.pdfLib || !this.ctx.sendDocument) return false;
+    try {
+      const { data, error } = await this.ctx.acc.rpc('order_document_print', { p_invoice: invoiceId });
+      if (error || !data) throw new Error(error?.message || 'no document');
+      const bytes = await buildProformaPdf(this.ctx.pdfLib, data);
+      await this.ctx.sendDocument(this.chatId, bytes, `${String(number).replace(/[\/\\]/g, '-')}.pdf`, `📋 Proforma <b>${esc(number)}</b> · ${inr(total)}`);
+      return true;
+    } catch (e) { console.warn('proforma pdf', e); return false; }
   }
 
   // ══ EXPENSES ═════════════════════════════════════════════════════════════

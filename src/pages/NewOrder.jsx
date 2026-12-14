@@ -125,7 +125,7 @@ export default function NewOrder() {
   // Repeat an order / convert a sample: copy the style, price, photo, tech pack and sizes.
   useEffect(() => {
     const srcId = repeatId || convertId
-    if (!srcId || isClient) return
+    if (!srcId || (isClient && convertId)) return
     ;(async () => {
       const { data: p } = await supabase.from('products').select('*, product_sizes(size_label, quantity), brands(name)').eq('id', srcId).maybeSingle()
       if (!p) { toast('That order could not be found.', 'error'); return }
@@ -140,7 +140,7 @@ export default function NewOrder() {
       }
       const labels = sortSizeLabels([...new Set([...DEFAULT_SIZES, ...Object.keys(ratio)])])
       const total = Object.values(ratio).reduce((a, v) => a + v, 0)
-      setBrandId(p.brand_id || '')
+      if (!isClient) setBrandId(p.brand_id || '')
       setStatus(isConvert ? 'in_production' : (p.status === 'sampling' ? 'sampling' : 'in_production'))
       setItems([{
         id: 1, pickedGarmentId: p.garment_id || '', name: p.name || '', styleCode: p.style_code || '',
@@ -364,6 +364,7 @@ export default function NewOrder() {
           due_date: dueDate || null,
           ...(orderDate && orderDate !== todayISO() ? { created_at: `${orderDate}T12:00:00+05:30` } : {}),
           status: isClient ? 'in_production' : status,
+          ...(isClient ? { client_request: true } : {}),   // waits for Needle Point to accept
           stage: 'cutting',
           planned_work: it.plannedWork || ['cutting', 'stitching', 'finishing'],
           cover_photo_url: finalPhoto,
@@ -383,9 +384,9 @@ export default function NewOrder() {
           .insert(productPayload)
           .select()
           .single()
-        if (pErr && /converted_from|sample_fee_adjust/.test(pErr.message || '')) {
-          // database not updated yet (ADD_order_intake.sql): save without the sample link
-          delete productPayload.converted_from; delete productPayload.sample_fee_adjust
+        if (pErr && /converted_from|sample_fee_adjust|client_request/.test(pErr.message || '')) {
+          // database not updated yet (ADD_order_intake.sql): save without those fields
+          delete productPayload.converted_from; delete productPayload.sample_fee_adjust; delete productPayload.client_request
           ;({ data: prod, error: pErr } = await supabase.from('products').insert(productPayload).select().single())
           if (!pErr) toast('Saved, but the sample fee adjustment needs ADD_order_intake.sql run in Supabase.', 'info', 8000)
         }
@@ -428,7 +429,7 @@ export default function NewOrder() {
         }),
       }
 
-      const summaryText = buildBatchSummaryText({ batch: batchData, brandName }) + (dueDate ? `\n*Delivery by:* ${new Date(dueDate + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}` : '')
+      const summaryText = (isClient ? `🤝 *Request from ${brandName}* (placed in their portal): accept it in the app under Orders.\n\n` : '') + buildBatchSummaryText({ batch: batchData, brandName }) + (dueDate ? `\n*Delivery by:* ${new Date(dueDate + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}` : '')
       sendTelegramMessage(summaryText, 'Markdown')
 
       if (proformaOn) {
@@ -451,6 +452,7 @@ export default function NewOrder() {
         const { error: cErr } = await supabase.from('products').update({ status: 'completed' }).eq('id', convertId)
         if (!cErr) toast('Sample marked done: production order created from it', 'success')
       }
+      if (isClient) toast('Order sent to Needle Point. You’ll see it confirmed in your orders.', 'success', 6000)
       navigate('/orders')
     } catch (err) {
       console.error('Submit Error:', err)
@@ -476,10 +478,10 @@ export default function NewOrder() {
 
       {copiedFrom && (
         <div className="bg-brand-950/40 border border-brand-900/70 rounded-2xl px-4 py-3 text-sm text-gray-200">
-          {copiedFrom.kind === 'sample' ? '🏭 Production order from the approved sample' : '🔁 Repeating'} <b>{copiedFrom.name}</b>
+          {copiedFrom.kind === 'sample' ? '🏭 Production order from the approved sample' : isClient ? '🔁 Reordering' : '🔁 Repeating'} <b>{copiedFrom.name}</b>
           {copiedFrom.brand ? ` · ${copiedFrom.brand}` : ''}
           <span className="text-gray-400"> · from {new Date(copiedFrom.date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}{copiedFrom.po ? ` (${copiedFrom.po})` : ''}.</span>
-          <span className="block text-xs text-gray-400 mt-0.5">{copiedFrom.kind === 'sample'
+          <span className="block text-xs text-gray-400 mt-0.5">{isClient ? 'Same style and sizes as last time. Change the total or any size, and Needle Point will confirm.' : copiedFrom.kind === 'sample'
             ? 'Photo, tech pack and style copied. Enter the production price and quantities; the sample is marked done when you save.'
             : 'Style, photo, tech pack, price and sizes copied. Change the total and the sizes follow the last order’s spread.'}</span>
           {copiedFrom.kind === 'sample' && sampleFee.amount > 0 && (

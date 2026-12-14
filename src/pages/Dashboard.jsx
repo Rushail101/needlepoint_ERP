@@ -7,6 +7,7 @@ import { useAuth } from '../components/PinGate.jsx'
 import { can } from '../permissions.js'
 import { deliveryStatus, isDone, todayISO, addDays, fmtDay, daysBetween } from '../production.js'
 import { pendingCount } from '../offlineQueue.js'
+import BrandRequests from '../components/BrandRequests.jsx'
 
 // Home for staff: what's late, what's due, what happened today, and where
 // time goes between stages.
@@ -100,6 +101,8 @@ export default function Dashboard() {
           {can(user, 'manage_materials') && <Link to="/materials" className="bg-gray-800 border border-gray-700 text-gray-200 rounded-xl px-3 py-2 text-xs font-semibold">Fabric &amp; trims</Link>}
         </div>
       </div>
+
+      {can(user, 'create_orders') && <BrandRequests compact />}
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
         <Card label="Active orders" value={active.length} sub={`${products.length - active.length} done / on hold`} onClick={() => navigate('/orders')} />

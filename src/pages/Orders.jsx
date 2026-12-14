@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import BrandRequests from '../components/BrandRequests.jsx'
 import { Link, useSearchParams } from 'react-router-dom'
 import { supabase, uploadPhoto } from '../supabaseClient.js'
 import Modal, { FormActions, inputClass, labelClass } from '../components/Modal.jsx'
@@ -240,6 +241,8 @@ export default function Orders() {
           </Link>
         )}
       </div>
+
+      {!isClient && canCreate && <BrandRequests onChange={load} />}
 
       <input
         value={search}

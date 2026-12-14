@@ -34,9 +34,13 @@ export default function OrderStart() {
   useEffect(() => {
     Promise.all([
       supabase.from('brands').select('id, name').order('name'),
-      supabase.from('products').select('id, name, brand_id, po_number, status, price_per_piece, cover_photo_url, created_at, product_sizes(quantity)')
+      supabase.from('products').select('id, name, brand_id, po_number, status, price_per_piece, cover_photo_url, created_at, converted_from, product_sizes(quantity)')
         .order('created_at', { ascending: false }).limit(400),
-    ]).then(([b, p]) => { setBrands(b.data || []); setOrders(p.data || []) })
+    ]).then(([b, p]) => {
+      // a sample that was turned into a production order isn't a style to repeat
+      const rows = p.data || [], wasSample = new Set(rows.map(o => o.converted_from).filter(Boolean))
+      setBrands(b.data || []); setOrders(rows.filter(o => !wasSample.has(o.id)))
+    })
   }, [])
 
   // brands with the most recent orders first

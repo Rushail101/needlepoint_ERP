@@ -683,3 +683,7 @@ END $$;
 -- Orders made from an approved sample (see add_order_intake.sql)
 ALTER TABLE ops.products ADD COLUMN IF NOT EXISTS converted_from    uuid REFERENCES ops.products(id) ON DELETE SET NULL;
 ALTER TABLE ops.products ADD COLUMN IF NOT EXISTS sample_fee_adjust numeric;
+
+-- Orders placed by a brand in its portal wait for you to accept (see add_brand_requests.sql)
+ALTER TABLE ops.products ADD COLUMN IF NOT EXISTS client_request boolean NOT NULL DEFAULT false;
+CREATE INDEX IF NOT EXISTS idx_products_client_request ON ops.products(client_request) WHERE client_request;
