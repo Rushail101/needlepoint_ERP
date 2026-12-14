@@ -5,6 +5,7 @@ import { STAGES, stageInfo } from '../stages.js'
 import { WORK_TYPE_LABEL } from '../workTypes.js'
 import Modal, { FormActions, inputClass, labelClass } from '../components/Modal.jsx'
 import ShipmentModal from '../components/ShipmentModal.jsx'
+import { marginOnOrder } from '../costing.js'
 import OrderEditModal from '../components/OrderEditModal.jsx'
 import JobCardModal from '../components/JobCardModal.jsx'
 import { exportProductPDF } from '../pdfExport.js'
@@ -91,6 +92,7 @@ export default function ProductDetail() {
     ['samples', `Samples (${samples.length})`],
     ...(!isClient ? [['work', `Work (${logs.length})`], ['materials', 'Materials'], ['jobwork', 'Job Work']] : []),
     ...(showFinancials ? [['billing', `Billing${docs.length ? ` (${docs.length})` : ''}`]] : []),
+    ...(can(user, 'view_costing') ? [['costing', 'Costing']] : []),
   ]
 
   return (
@@ -165,6 +167,7 @@ export default function ProductDetail() {
       {!isClient && activeTab === 'work' && <WorkLogsTab logs={logs} canLog={canLog} onOpenLogModal={() => setModal('log')} onReload={loadProduct} />}
       {!isClient && activeTab === 'materials' && <MaterialsPanel product={product} canEdit={can(user, 'manage_materials')} />}
       {!isClient && activeTab === 'jobwork' && <JobWorkPanel product={product} canEdit={can(user, 'manage_job_work')} />}
+      {activeTab === 'costing' && can(user, 'view_costing') && <CostingTab product={product} totalQty={totalQty} />}
       {showFinancials && activeTab === 'billing' && <BillingTab docs={docs} orderKey={orderKeyOf(product)} canMake={canMakeProforma(user) && !isClient} onChanged={() => loadOrderDocuments(orderKeyOf(product)).then(setDocs)} />}
 
       {modal === 'ship' && <ShipmentModal product={product} sizes={sizes} onClose={() => setModal(null)} onUpdated={loadProduct} />}
@@ -536,5 +539,71 @@ function LogWorkModal({ product, sizes, employees, defaultEmployee, onClose, onS
       </form>
       <p className="text-[11px] text-gray-500 mt-2">For QC with rejections, use the Work Log screen.</p>
     </Modal>
+  )
+}
+
+// ── Costing: what this order costs to make vs what it's charged ──────────────
+// Uses the latest costing made for this order; otherwise the latest one for its catalog style.
+function CostingTab({ product, totalQty }) {
+  const inr2 = v => '₹' + Number(v || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  const [rows, setRows] = useState(null)
+  const [pick, setPick] = useState('')
+  useEffect(() => {
+    const ors = [`product_id.eq.${product.id}`]
+    if (product.garment_id) ors.push(`garment_id.eq.${product.garment_id}`)
+    supabase.from('costings').select('*').eq('kind', 'garment').or(ors.join(',')).order('created_at', { ascending: false })
+      .then(({ data, error }) => setRows(error ? [] : (data || [])))
+  }, [product.id, product.garment_id])
+  if (rows === null) return <div className="text-gray-400 text-sm">Loading…</div>
+  const forOrder = rows.filter(r => r.product_id === product.id)
+  const chosen = rows.find(r => r.id === pick) || forOrder[0] || rows[0]
+  const m = chosen ? marginOnOrder(chosen, product.price_per_piece, totalQty) : null
+  const box = 'bg-gray-900 border border-gray-800 rounded-2xl p-4'
+  return (
+    <div className="space-y-3">
+      {!chosen ? (
+        <div className={box}>
+          <p className="text-sm text-gray-400 mb-3">No costing for this order{product.garment_id ? ' or its catalog style' : ''} yet.</p>
+          <Link to={`/costing?product=${product.id}`} className="inline-block bg-brand-600 hover:bg-brand-700 text-white rounded-xl px-4 py-2 font-semibold text-sm">🧮 Cost this order</Link>
+        </div>
+      ) : (
+        <div className={box}>
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <div className="text-sm font-semibold text-gray-100">{chosen.name}</div>
+              <div className="text-[11px] text-gray-500">
+                {chosen.product_id === product.id ? 'Costed for this order' : 'Costing of the catalog style'} · {chosen.order_type || ''} · {new Date(chosen.created_at).toLocaleDateString('en-IN')}
+              </div>
+            </div>
+            {rows.length > 1 && (
+              <select value={chosen.id} onChange={e => setPick(e.target.value)} className="bg-gray-950 border border-gray-700 text-gray-300 rounded-lg px-2 py-1 text-xs">
+                {rows.map(r => <option key={r.id} value={r.id}>{r.name} · {new Date(r.created_at).toLocaleDateString('en-IN')}{r.product_id === product.id ? ' (this order)' : ''}</option>)}
+              </select>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm">
+            {[['Cost / pc', inr2(chosen.total_cost), 'text-gray-100'], ['Costed sale / pc', inr2(chosen.sale_price), 'text-gray-300'],
+              ['Order price / pc', product.price_per_piece != null ? inr2(product.price_per_piece) : 'Not set', 'text-gray-100'],
+              ['Profit / pc', m ? `${inr2(m.perPiece)}${m.pct != null ? ` (${m.pct}%)` : ''}` : '—', m && m.perPiece < 0 ? 'text-red-400' : 'text-emerald-400']].map(([l, v, tone]) => (
+              <div key={l} className="bg-gray-950 border border-gray-800 rounded-xl px-3 py-2">
+                <div className="text-[11px] uppercase tracking-wider text-gray-500 font-bold">{l}</div>
+                <div className={`font-semibold ${tone}`}>{v}</div>
+              </div>
+            ))}
+          </div>
+          {m?.total != null && (
+            <p className={`mt-3 text-sm ${m.total < 0 ? 'text-red-400' : 'text-gray-300'}`}>
+              On {totalQty} pcs: {m.total < 0 ? 'loss' : 'profit'} of <strong>{inr2(Math.abs(m.total))}</strong> before GST.
+              {m.price < chosen.sale_price && m.perPiece >= 0 && <span className="text-amber-400"> You're charging {inr2(chosen.sale_price - m.price)}/pc less than the costed sale price.</span>}
+            </p>
+          )}
+          {product.price_per_piece == null && <p className="mt-3 text-xs text-amber-400">Set the order's price per piece (✎ Edit) to see the profit.</p>}
+          <div className="flex gap-3 mt-3 text-xs">
+            <Link to={`/costing?product=${product.id}`} className="text-brand-400">🧮 New costing for this order</Link>
+            <Link to="/costing?tab=saved" className="text-gray-400">All costings →</Link>
+          </div>
+        </div>
+      )}
+    </div>
   )
 }

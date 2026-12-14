@@ -17,6 +17,7 @@ export const ROLES = {
       'manage_employees',
       'manage_brands',
       'manage_pins',
+      'view_costing',   // costings show your margins: admin only
     ],
   },
   manager: {

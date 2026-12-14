@@ -21,6 +21,7 @@ import Access from './pages/Access.jsx'
 import Materials from './pages/Materials.jsx'
 import JobWork from './pages/JobWork.jsx'
 import Settings from './pages/Settings.jsx'
+import Costing from './pages/Costing.jsx'
 
 // `need` is the permission that shows the item; `main` puts it in the phone's bottom bar.
 const NAV = [
@@ -30,6 +31,7 @@ const NAV = [
   { to: '/materials', label: 'Fabric', icon: '🧶', need: 'manage_materials', main: true },
   { to: '/jobwork', label: 'Job Work', icon: '🏭', need: 'manage_job_work' },
   { to: '/garments', label: 'Catalog', icon: '👕', need: 'manage_garment_catalog' },
+  { to: '/costing', label: 'Costing', icon: '🧮', need: 'view_costing' },
   { to: '/employees', label: 'Team', icon: '👥', need: 'view_team' },
   { to: '/brands', label: 'Brands', icon: '🏷️', need: 'view_brands' },
   { to: '/access', label: 'Access', icon: '🔑', need: 'manage_pins' },
@@ -144,6 +146,7 @@ function MainShell() {
               {can(user, 'view_brands') && <Route path="/brands" element={<Brands />} />}
               {can(user, 'view_team') && <Route path="/employees" element={<Employees />} />}
               {can(user, 'view_team') && <Route path="/employees/:id" element={<EmployeeSummary />} />}
+              {can(user, 'view_costing') && <Route path="/costing" element={<Costing />} />}
               {can(user, 'manage_pins') && <Route path="/access" element={<Access />} />}
               {can(user, 'manage_pins') && <Route path="/settings" element={<Settings />} />}
             </>

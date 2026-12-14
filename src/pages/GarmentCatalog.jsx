@@ -4,11 +4,14 @@ import { supabase, uploadPhoto, must } from '../supabaseClient.js'
 import Modal, { FormActions, inputClass, labelClass } from '../components/Modal.jsx'
 import { useAuth } from '../components/PinGate.jsx'
 import { can } from '../permissions.js'
+import { Link } from 'react-router-dom'
 
 export default function GarmentCatalog() {
   const { user } = useAuth()
   const isClient = user?.role === 'client'
   const canEdit = can(user, 'manage_garment_catalog')
+  const canCost = can(user, 'view_costing')
+  const [costs, setCosts] = useState({})   // garment_id → latest garment costing
 
   const [garments, setGarments] = useState([])
   const [brands, setBrands] = useState([])
@@ -32,6 +35,14 @@ export default function GarmentCatalog() {
     const counts = {}
     ;(orders || []).forEach(o => { counts[o.garment_id] = (counts[o.garment_id] || 0) + 1 })
     setOrderCounts(counts)
+
+    if (canCost) {
+      const { data: c } = await supabase.from('costings').select('garment_id, total_cost, sale_price, created_at')
+        .eq('kind', 'garment').not('garment_id', 'is', null).order('created_at', { ascending: false })
+      const latest = {}
+      ;(c || []).forEach(r => { if (!latest[r.garment_id]) latest[r.garment_id] = r })
+      setCosts(latest)
+    }
   }
 
   useEffect(() => { load() }, [user?.brandId])
@@ -128,6 +139,15 @@ export default function GarmentCatalog() {
                   </span>
                 )}
               </div>
+              {canCost && (
+                <Link to={`/costing?garment=${g.id}`} onClick={e => e.stopPropagation()}
+                  className="mt-1.5 flex items-center justify-between text-[11px] text-gray-400 hover:text-gray-200">
+                  {costs[g.id]
+                    ? <span>🧮 Cost ₹{Number(costs[g.id].total_cost).toLocaleString('en-IN')} → <span className="text-emerald-400">₹{Number(costs[g.id].sale_price).toLocaleString('en-IN')}</span></span>
+                    : <span>🧮 Not costed yet</span>}
+                  <span className="text-brand-400">{costs[g.id] ? 'Re-cost' : 'Cost it'} →</span>
+                </Link>
+              )}
             </div>
           </div>
         ))}

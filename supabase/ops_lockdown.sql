@@ -50,6 +50,14 @@ do $$ declare t text; begin
   end loop;
 end $$;
 
+-- Costings show your margins: admin only.
+do $$ begin
+  if to_regclass('ops.costings') is not null then
+    alter table ops.costings enable row level security;
+    create policy admin_all on ops.costings for all using (ops.ops_is_admin()) with check (ops.ops_is_admin());
+  end if;
+end $$;
+
 -- Only the admin manages logins, settings and pay.
 drop policy if exists staff_all on ops.access_pins;
 create policy admin_all on ops.access_pins for all using (ops.ops_is_admin()) with check (ops.ops_is_admin());
