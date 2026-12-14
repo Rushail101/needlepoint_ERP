@@ -6,8 +6,13 @@
 --   3. The bot uses the same NP_DIGEST_SECRET as the 8 pm team digest. If you never set it:
 --        supabase secrets set NP_DIGEST_SECRET=<any long random text>
 --      Optional: NP_APP_URL=<your ops app link> adds an "Open Today in the app" button.
---   4. pg_cron and pg_net must be on (Database → Extensions) — they already are if the 8 pm digest runs.
+--   4. The lines below switch on pg_cron and pg_net for you.
 -- Then replace YOUR-PROJECT-REF and SAME-AS-NP_DIGEST_SECRET below and run this.
+-- Turns on the two Supabase extensions this needs (free, built in). Safe to run again.
+create extension if not exists pg_cron with schema pg_catalog;
+grant usage on schema cron to postgres;
+create extension if not exists pg_net with schema extensions;
+
 select cron.unschedule('np-morning-brief') where exists (select 1 from cron.job where jobname = 'np-morning-brief');
 select cron.unschedule('np-evening-close') where exists (select 1 from cron.job where jobname = 'np-evening-close');
 
