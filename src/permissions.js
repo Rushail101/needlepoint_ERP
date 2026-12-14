@@ -18,6 +18,7 @@ export const ROLES = {
       'manage_brands',
       'manage_pins',
       'view_costing',   // costings show your margins: admin only
+      'view_today',     // Today panel on Home: money and what needs you (admin only)
     ],
   },
   manager: {

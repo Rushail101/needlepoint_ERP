@@ -182,6 +182,9 @@ export function parsePastDate(text: string, today: Date): string | null {
   if (r > today && !hasYear) r.setFullYear(r.getFullYear() - 1);
   return r > today ? null : iso(r);
 }
+const STAGE_WORD: Record<string, string> = { cutting: 'Cutting', printing_embroidery: 'Print/Emb', stitching: 'Stitching', qc: 'QC', packed: 'Packed' };
+const WORK_TYPE_WORD: Record<string, string> = { cutting: 'Cutting', screen_printing: 'Printing', embroidery: 'Embroidery', stitching: 'Stitching', qc: 'QC', packing: 'Packing', alteration: 'Alteration', sampling: 'Sampling', finishing: 'Finishing', other: 'Other' };
+const QUICK_CATS = ['Raw Materials', 'Job work', 'Shipping & Freight', 'Travel', 'Printing & Packaging', 'Wages & Salaries'];
 const fmtDay = (s: string) => new Date(s + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
 
 export function suggestedStage(stage: string, sizes: any[], logs: any[]) {
@@ -225,6 +228,22 @@ export async function handleUpdate(update: any, ctx: any) {
     console.error(e);
     await bot.say(`⚠️ Something went wrong: ${esc(e?.message || e)}\nType <b>menu</b> to start again.`);
   }
+}
+
+// Called by the 10 am / 6 pm schedule (index.ts): the morning brief or the evening close,
+// sent privately to every connected admin (you and your partners).
+export async function runScheduled(job: string, ctx: any) {
+  const { data: admins } = await ctx.db.from('telegram_users').select('tg_user_id, name, role').eq('role', 'admin').eq('active', true);
+  const sent: any[] = [];
+  for (const a of admins || []) {
+    const bot = new Bot(ctx, Number(a.tg_user_id), { id: Number(a.tg_user_id), first_name: a.name });
+    try {
+      if (!(await bot.auth())) continue;
+      if (job === 'brief') await bot.sendBrief(); else if (job === 'close') await bot.sendClose();
+      sent.push(a.name);
+    } catch (e) { console.error('scheduled', job, a.name, e); }
+  }
+  return { job, sent };
 }
 
 class Bot {
@@ -276,6 +295,7 @@ class Bot {
     if (data.startsWith('m:')) { await this.reset(); return this.start(data.slice(2)); }
     if (/^do:(log|stage|dispatch)$/.test(data)) { const pid = this.st.d?.pid; await this.reset(); return this.start(data.slice(3), pid ? { pid } : {}); }
     if (data.startsWith('again:')) { this.st = { flow: 'log', d: { pid: data.slice(6) } }; return this.logNext(); }
+    if (data.startsWith('bf:') || data.startsWith('cl:')) return this.dayButton(data);
     if (!this.st.flow) return this.say('That menu has expired.', this.menuButtons());
     const [k, v] = data.split(':');
     const f = this.st.flow;
@@ -878,6 +898,118 @@ class Bot {
       await this.ctx.sendDocument(this.chatId, bytes, `${String(number).replace(/[\/\\]/g, '-')}.pdf`, `📋 Proforma <b>${esc(number)}</b> · ${inr(total)}`);
       return true;
     } catch (e) { console.warn('proforma pdf', e); return false; }
+  }
+
+  // ══ MORNING BRIEF (10 am) & EVENING CLOSE (6 pm) ═════════════════════════
+  // Both read ops.np_today(), the same numbers as the Today list on the app's Home screen.
+  async today() {
+    const { data, error } = await this.db.rpc('np_today', {});
+    if (error) throw new Error(error.message);
+    return data;
+  }
+  isAdmin() { return this.user?.role === 'admin'; }
+  appButton() { return this.ctx.appUrl ? [{ text: '📱 Open Today in the app', url: this.ctx.appUrl }] : null; }
+  orderLine(o: any) {
+    return `${esc(o.brand || '')} · ${esc(o.name)}${o.qty ? ` ${o.qty} pcs` : ''}`;
+  }
+
+  async sendBrief() {
+    if (!this.isAdmin()) return;
+    const t = await this.today();
+    const first = esc(String(this.user.name || '').split(' ')[0]);
+    const day = new Date(t.date + 'T12:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+    const stage = (s: string) => STAGE_WORD[s] || s;
+    const parts = [`☀️ <b>Good morning, ${first}</b> · ${day}`];
+    if (t.due_week.length) parts.push(`\n📦 <b>Due this week (${t.due_week.length})</b>\n` + t.due_week.slice(0, 4).map((o: any) => `• ${this.orderLine(o)} · ${fmtDay(o.due_date)} · ${stage(o.stage)} ${o.pct}%`).join('\n') + (t.due_week.length > 4 ? `\n<i>+${t.due_week.length - 4} more</i>` : ''));
+    if (t.late.length) parts.push(`\n🔴 <b>Late (${t.late.length})</b>\n` + t.late.slice(0, 3).map((o: any) => `• ${this.orderLine(o)} · ${o.days_late} day${o.days_late === 1 ? '' : 's'} late, at ${stage(o.stage)}`).join('\n') + (t.late.length > 3 ? `\n<i>+${t.late.length - 3} more</i>` : ''));
+    if (t.stuck.length) parts.push(`\n🐢 <b>Not moving</b>\n` + t.stuck.slice(0, 3).map((o: any) => `• ${this.orderLine(o)} · ${o.days} days in ${stage(o.stage)}`).join('\n'));
+    const money = [`In the bank <b>${inr(t.bank.balance)}</b>${t.bank.as_of ? ` <i>(statement till ${fmtDay(t.bank.as_of)})</i>` : ''}`];
+    if (t.expected_week.amount > 0) money.push(`Expected this week <b>${inr(t.expected_week.amount)}</b> (${t.expected_week.count})`);
+    if (t.unpaid_proformas.length) { const u = t.unpaid_proformas[0]; money.push(`<i>${esc(u.party || '')} ${inr(u.due)} is ${u.days} days unpaid (${esc(u.invoice_number)})</i>`); }
+    parts.push(`\n💰 <b>Money</b>\n` + money.join('\n'));
+    const waiting = [
+      t.requests.length ? `${t.requests.length} order request${t.requests.length === 1 ? '' : 's'} from brands` : '',
+      t.bank.to_link ? `${t.bank.to_link} bank row${t.bank.to_link === 1 ? '' : 's'} to link (${inr(t.bank.to_link_amount)})` : '',
+      t.doubles ? `${t.doubles} possible double entr${t.doubles === 1 ? 'y' : 'ies'}` : '',
+      t.unpaid_proformas.length > 1 ? `${t.unpaid_proformas.length} proformas unpaid 7+ days` : '',
+    ].filter(Boolean);
+    parts.push(waiting.length ? `\n🔎 <b>Waiting for you (${waiting.length})</b>\n` + waiting.map(w => `• ${w}`).join('\n') : `\n✅ Nothing waiting for you.`);
+    const kb: any[] = [];
+    const r1 = [];
+    if (t.late.length) r1.push(b(`⏰ Late (${t.late.length})`, 'bf:late'));
+    if (t.due_week.length) r1.push(b('📦 This week', 'bf:week'));
+    if (r1.length) kb.push(r1);
+    if (t.requests.length) kb.push([b(`🤝 Brand requests (${t.requests.length})`, 'bf:req')]);
+    if (t.unpaid_proformas.length) kb.push([b('🧾 Unpaid proformas', 'bf:unpaid')]);
+    const app = this.appButton(); if (app) kb.push(app);
+    return this.say(parts.join('\n'), kb);
+  }
+
+  async sendClose() {
+    if (!this.isAdmin()) return;
+    const t = await this.today();
+    const day = new Date(t.date + 'T12:00:00').toLocaleDateString('en-IN', { weekday: 'short', day: 'numeric', month: 'short' });
+    const work = Object.entries(t.day.work || {}).sort((a: any, z: any) => z[1] - a[1]).map(([k, v]) => `${WORK_TYPE_WORD[k] || k} ${v}`).join(' · ');
+    const lines = [
+      `🌙 <b>Close the day</b> · ${day}`,
+      `🧵 Work: ${work || 'nothing logged'}${t.day.rejected ? ` · ❌ ${t.day.rejected} rejected` : ''}`,
+      `🚚 Dispatched: ${t.day.dispatched ? `${t.day.dispatched} pcs · ${t.day.dispatched_orders} order${t.day.dispatched_orders === 1 ? '' : 's'}` : 'nothing'}`,
+      `💰 Money in: <b>${inr(t.day.money_in)}</b>`,
+      `💸 Money out: <b>${inr(t.day.money_out)}</b>${t.day.expenses ? ` · ${t.day.expenses} expense${t.day.expenses === 1 ? '' : 's'}` : ''}`,
+    ];
+    const toTag = t.day.to_tag || [];
+    if (!toTag.length) { lines.push('\n👍 No loose ends.'); return this.say(lines.join('\n'), [[b('✅ Close the day', 'cl:done')]]); }
+    lines.push(`\n<b>${toTag.length === 1 ? 'One loose end' : `${toTag.length} loose ends`}</b>: ${toTag.length === 1 ? 'this expense has' : 'these expenses have'} no category yet. Tap one:`);
+    await this.say(lines.join('\n'));
+    for (const e of toTag) {
+      await this.say(`${inr(e.amount)}${e.payee ? ` · <b>${esc(e.payee)}</b>` : ''}${e.logged_by ? ` <i>(${esc(e.logged_by)})</i>` : ''}`,
+        [...rows(QUICK_CATS.map(c => b(`${CAT_ICON[c]} ${c}`, `cl:c:${e.id}:${EXPENSE_CATEGORIES.indexOf(c)}`)), 2), [b('🧾 Leave as Miscellaneous', `cl:c:${e.id}:${EXPENSE_CATEGORIES.indexOf('Miscellaneous')}`)]]);
+    }
+    return this.say('When you’re done:', [[b('✅ Close the day', 'cl:done')]]);
+  }
+
+  async dayButton(data: string) {
+    if (!this.isAdmin()) return this.say('Only the admin can use this.');
+    const parts = data.split(':');
+    const t = parts[0] === 'bf' ? await this.today() : null;
+    const stage = (s: string) => STAGE_WORD[s] || s;
+    if (data === 'bf:late') return this.say(`🔴 <b>Late orders</b>\n` + (t.late.map((o: any) => `• ${this.orderLine(o)} · due ${fmtDay(o.due_date)} (${o.days_late}d late) · ${stage(o.stage)}`).join('\n') || 'None 🎉'));
+    if (data === 'bf:week') return this.say(`📦 <b>Due this week</b>\n` + (t.due_week.map((o: any) => `• ${this.orderLine(o)} · ${fmtDay(o.due_date)} · ${stage(o.stage)} ${o.pct}%`).join('\n') || 'Nothing due 🎉'));
+    if (data === 'bf:unpaid') return this.say(`🧾 <b>Proformas unpaid 7+ days</b>\n` + t.unpaid_proformas.map((u: any) => `• ${esc(u.party || '')} · ${esc(u.invoice_number)} · ${inr(u.due)} · ${u.days} days`).join('\n'));
+    if (data === 'bf:req') {
+      if (!t.requests.length) return this.say('No brand requests waiting 🎉');
+      for (const r of t.requests) await this.say(`🤝 <b>${esc(r.brand || '')}</b> wants ${esc(r.name)} × ${r.qty}${r.due_date ? ` by ${fmtDay(r.due_date)}` : ''}`,
+        [[b('✅ Accept + proforma PDF', `bf:acc:${r.id}:pf`)], [b('✅ Accept only', `bf:acc:${r.id}:no`)]]);
+      return;
+    }
+    if (parts[1] === 'acc') {
+      const id = parts[2];
+      const { data: p, error } = await this.db.from('products').update({ client_request: false }).eq('id', id).select('id, brand_id, po_number, name').maybeSingle();
+      if (error || !p) return this.say(`⚠️ ${esc(error?.message || 'That request is gone.')}`);
+      let note = '';
+      if (parts[3] === 'pf') {
+        const key = (p.po_number || '').trim() ? `PO:${p.brand_id || 'none'}|${p.po_number.trim().toUpperCase()}` : `P:${p.id}`;
+        const { data: pf, error: e2 } = await this.ctx.acc.rpc('create_order_proforma', { p_order_key: key });
+        if (e2) note = `\n⚠️ Proforma not made: ${esc(e2.message)}`;
+        else note = (await this.sendProformaPdf(pf.id, pf.number, pf.total)) ? `\n📋 Proforma ${esc(pf.number)}: PDF above 👆` : `\n📋 Proforma ${esc(pf.number)} made.`;
+      }
+      return this.say(`✅ Accepted: ${esc(p.name)}.${note}`);
+    }
+    if (parts[0] === 'cl' && parts[1] === 'c') {
+      const cat = EXPENSE_CATEGORIES[Number(parts[3])] || 'Miscellaneous';
+      const { error } = await this.ctx.acc.rpc('bot_set_expense_category', { p_id: parts[2], p_category: cat });
+      if (error) return this.say(`⚠️ ${esc(error.message)}`);
+      // mark it as looked at, so it doesn't come back as a loose end
+      if (cat === 'Miscellaneous') await this.ctx.acc.from('expenses').update({ description: 'Checked at close' }).eq('id', parts[2]).is('description', null);
+      return this.say(`${CAT_ICON[cat] || '✓'} ${esc(cat)}`);
+    }
+    if (data === 'cl:done') {
+      const { data: r, error } = await this.db.rpc('np_close_day', { p_by: this.user.name });
+      if (error) return this.say(`⚠️ ${esc(error.message)}`);
+      const streak = `🔥 <b>${r.streak} day${r.streak === 1 ? '' : 's'}</b> closed in a row`;
+      if (r.already_by && r.already_by !== this.user.name) return this.say(`${esc(r.already_by)} already closed today. ${streak}. Good night!`);
+      return this.say(`${streak}. Good night! 🌙`);
+    }
   }
 
   // ══ EXPENSES ═════════════════════════════════════════════════════════════

@@ -56,7 +56,7 @@ export default function BrandRequests({ compact = false, onChange }) {
   }
 
   return (
-    <div className="bg-gray-900 border border-brand-900/70 rounded-2xl p-4 mb-4">
+    <div id="brand-requests" className="bg-gray-900 border border-brand-900/70 rounded-2xl p-4 mb-4">
       <div className="flex items-center justify-between mb-2">
         <h3 className="text-sm font-bold text-gray-100">🤝 New from brands <span className="text-brand-400">({groups.length})</span></h3>
         <span className="text-[11px] text-gray-500">Placed from their portal · starts once you accept</span>

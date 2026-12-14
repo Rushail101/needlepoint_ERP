@@ -5,7 +5,7 @@
 // One-time setup: open  https://<project-ref>.supabase.co/functions/v1/ops-telegram-bot?setup=<NP_TG_WEBHOOK_SECRET>
 // in a browser. That points Telegram at this function and saves the bot's username for the app.
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import { handleUpdate } from './bot.ts';
+import { handleUpdate, runScheduled } from './bot.ts';
 import * as pdfLib from 'npm:pdf-lib@1.17.1';
 import { sendTelegram } from '../_shared.ts';
 
@@ -99,6 +99,16 @@ Deno.serve(async (req) => {
     return page('Bot connected', `@${username} now answers messages. Each person connects from the Needle Point app → <b>📲 Telegram</b>.`);
   }
 
+  // ── 10 am brief / 6 pm close, from the schedule (supabase/today_schedule.sql) ──
+  const digestSecret = Deno.env.get('NP_DIGEST_SECRET') ?? '';
+  if (req.method === 'POST' && digestSecret && req.headers.get('x-digest-secret') === digestSecret) {
+    const body = await req.json().catch(() => ({}));
+    const job = String(body?.job || '');
+    if (!['brief', 'close'].includes(job)) return new Response('Unknown job', { status: 400 });
+    const result = await runScheduled(job, { db, acc, tg, download, ocr, sendDocument, pdfLib, appUrl: Deno.env.get('NP_APP_URL') || '', alert: (t: string) => sendTelegram(t, 'HTML') });
+    return new Response(JSON.stringify(result), { headers: { 'Content-Type': 'application/json' } });
+  }
+
   // ── updates from Telegram ──
   if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
   if (!SECRET || req.headers.get('x-telegram-bot-api-secret-token') !== SECRET) return new Response('Forbidden', { status: 403 });
@@ -111,6 +121,6 @@ Deno.serve(async (req) => {
     if (/^\/order(@\w+)?$/i.test(text.trim())) update.callback_query = { id: '0', from: update.message.from, message: { chat: update.message.chat }, data: 'm:order' };
     if (update.callback_query) delete update.message;
   }
-  await handleUpdate(update, { db, acc, tg, download, ocr, sendDocument, pdfLib, alert: (t: string) => sendTelegram(t, 'HTML') });
+  await handleUpdate(update, { db, acc, tg, download, ocr, sendDocument, pdfLib, appUrl: Deno.env.get('NP_APP_URL') || '', alert: (t: string) => sendTelegram(t, 'HTML') });
   return new Response('ok');
 });

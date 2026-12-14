@@ -8,6 +8,7 @@ import { can } from '../permissions.js'
 import { deliveryStatus, isDone, todayISO, addDays, fmtDay, daysBetween } from '../production.js'
 import { pendingCount } from '../offlineQueue.js'
 import BrandRequests from '../components/BrandRequests.jsx'
+import TodayPanel from '../components/TodayPanel.jsx'
 
 // Home for staff: what's late, what's due, what happened today, and where
 // time goes between stages.
@@ -102,6 +103,7 @@ export default function Dashboard() {
         </div>
       </div>
 
+      {can(user, 'view_today') && <TodayPanel />}
       {can(user, 'create_orders') && <BrandRequests compact />}
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
