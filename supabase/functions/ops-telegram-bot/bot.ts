@@ -999,6 +999,12 @@ class Bot {
       attachment_path, attachment_name: attachment_path ? (d.fname || 'screenshot.jpg') : '', logged_by: this.user.name, tg_file_uid: d.file_uid || '',
     } });
     if (error) throw new Error(error.message);
+    // If a bank import already booked this payment, the bank row now points at this expense
+    // instead of counting it twice (needs the invoice ERP's 006_bank_no_double.sql; skipped without it).
+    if (r.journal_posted) {
+      const { data: je } = await this.ctx.acc.from('journal_entries').select('id').eq('source', 'expense').eq('source_id', r.id).maybeSingle();
+      if (je?.id) await this.ctx.acc.rpc('absorb_bank_import', { p_journal_id: je.id }).then(() => {}, () => {});
+    }
     this.st = { flow: 'exp', await: 'exp_bill', d: { id: r.id } };
     await this.save();
     return this.say(`✅ <b>Saved</b> · ${inr2(d.amount)} · ${CAT_ICON[d.category] || ''} ${esc(d.category)}${d.payee ? ` · ${esc(d.payee)}` : ''} · ${fmtDay(d.date)}\n<i>It's in the invoice ERP under Expenses${r.journal_posted ? ' and the books' : ''}.</i>${r.journal_posted ? '' : '\n⚠️ Journal entry not posted (an account is missing in the Chart of Accounts). Post it later from Journal Health.'}\n\n🧾 <b>Got a bill for this?</b> Send a photo or PDF of it now.`,
