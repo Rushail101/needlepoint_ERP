@@ -7,7 +7,7 @@ import { inputClass, labelClass } from '../components/Modal.jsx'
 import { useAuth } from '../components/PinGate.jsx'
 import { sendTelegramMessage } from '../telegram.js'
 import { buildBatchSummaryText } from '../orderSummary.js'
-import { orderKeyOf } from '../billing.js'
+import { orderKeyOf, stateFromGSTIN, isGSTINValid } from '../billing.js'
 import { canMakeProforma, createOrderProforma, printOrderDocument, loadLinkedBrandIds, nextProformaNumber } from '../proforma.js'
 import { can } from '../permissions.js'
 import { ratioOf, hasRatio, splitTotal, usualLeadDays, priceCheck, sortSizeLabels } from '../intake.js'
@@ -35,6 +35,7 @@ export default function NewOrder() {
   const [brandHist, setBrandHist] = useState({ ratio: null, lead: null })   // the brand's usual sizes and lead time
   const [dueTouched, setDueTouched] = useState(false)
   const [costs, setCosts] = useState({})                   // garment_id → latest costing (admin only)
+  const [sampleFee, setSampleFee] = useState({ amount: 0, adjust: true })   // converting a sample: its fee, adjusted on the proforma
 
   const [brands, setBrands] = useState([])
   const [savedGarments, setSavedGarments] = useState([])
@@ -42,7 +43,7 @@ export default function NewOrder() {
   // "+ New brand": typed in right here and saved together with the order.
   const NEW_BRAND = '__new__'
   const isNewBrand = !isClient && brandId === NEW_BRAND
-  const [newBrand, setNewBrand] = useState({ name: '', contact: '', phone: '', logoFile: null, logoPreview: '' })
+  const [newBrand, setNewBrand] = useState({ name: '', contact: '', phone: '', gstin: '', logoFile: null, logoPreview: '', more: false })
   const setNB = (k, v) => setNewBrand(b => ({ ...b, [k]: v }))
   const [poNumber, setPoNumber] = useState('')
   const [status, setStatus] = useState('in_production')
@@ -151,6 +152,7 @@ export default function NewOrder() {
         ratioLabel: hasRatio(ratio) ? 'the last order' : null,
       }])
       setCopiedFrom({ id: p.id, name: p.name, brand: p.brands?.name, date: p.created_at, po: p.po_number, kind: isConvert ? 'sample' : 'repeat' })
+      if (isConvert) setSampleFee({ amount: Number(p.total_amount) || 0, adjust: Number(p.total_amount) > 0 })
     })()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [repeatId, convertId])
@@ -270,6 +272,10 @@ export default function NewOrder() {
       toast('Enter the new brand\'s name.', 'error')
       return
     }
+    if (isNewBrand && newBrand.gstin.trim() && !isGSTINValid(newBrand.gstin.trim().toUpperCase())) {
+      toast('That GSTIN doesn\'t look right. Check it, or leave it empty and add it later.', 'error')
+      return
+    }
 
     for (const it of items) {
       if (!it.name.trim()) {
@@ -298,6 +304,8 @@ export default function NewOrder() {
           const { data: nb, error: bErr } = await supabase.from('brands').insert({
             name: typed, logo_url: logoUrl,
             contact_person: newBrand.contact.trim() || null, contact_phone: newBrand.phone.trim() || null,
+            gstin: newBrand.gstin.trim().toUpperCase() || null, state: stateFromGSTIN(newBrand.gstin.trim().toUpperCase()) || null,
+            pan: newBrand.gstin.trim().length === 15 ? newBrand.gstin.trim().toUpperCase().slice(2, 12) : null,
           }).select().single()
           if (bErr) throw new Error(`Saving the brand: ${bErr.message}`)
           finalBrandId = nb.id; finalBrandName = nb.name
@@ -366,11 +374,21 @@ export default function NewOrder() {
           total_amount: grand,
         }
 
-        const { data: prod, error: pErr } = await supabase
+        if (convertId && it === items[0]) {
+          productPayload.converted_from = convertId
+          if (sampleFee.adjust && sampleFee.amount > 0) productPayload.sample_fee_adjust = sampleFee.amount
+        }
+        let { data: prod, error: pErr } = await supabase
           .from('products')
           .insert(productPayload)
           .select()
           .single()
+        if (pErr && /converted_from|sample_fee_adjust/.test(pErr.message || '')) {
+          // database not updated yet (ADD_order_intake.sql): save without the sample link
+          delete productPayload.converted_from; delete productPayload.sample_fee_adjust
+          ;({ data: prod, error: pErr } = await supabase.from('products').insert(productPayload).select().single())
+          if (!pErr) toast('Saved, but the sample fee adjustment needs ADD_order_intake.sql run in Supabase.', 'info', 8000)
+        }
 
         if (pErr) throw new Error(/due_date/.test(pErr.message || '') ? 'The database needs migration_008 (delivery dates) — ask the admin to run it.' : (pErr.message || 'Error creating product record'))
 
@@ -426,6 +444,9 @@ export default function NewOrder() {
         }
       }
 
+      if (canCost && items.some(it => !it.pickedGarmentId && it.saveToCatalog)) {
+        toast('New style saved to the catalog. Cost it any time from Catalog → 🧮 Cost it.', 'info', 7000)
+      }
       if (convertId) {
         const { error: cErr } = await supabase.from('products').update({ status: 'completed' }).eq('id', convertId)
         if (!cErr) toast('Sample marked done: production order created from it', 'success')
@@ -461,6 +482,12 @@ export default function NewOrder() {
           <span className="block text-xs text-gray-400 mt-0.5">{copiedFrom.kind === 'sample'
             ? 'Photo, tech pack and style copied. Enter the production price and quantities; the sample is marked done when you save.'
             : 'Style, photo, tech pack, price and sizes copied. Change the total and the sizes follow the last order’s spread.'}</span>
+          {copiedFrom.kind === 'sample' && sampleFee.amount > 0 && (
+            <label className="flex items-start gap-2 mt-2 text-xs text-gray-200 cursor-pointer">
+              <input type="checkbox" checked={sampleFee.adjust} onChange={(e) => setSampleFee(f => ({ ...f, adjust: e.target.checked }))} className="mt-0.5 rounded border-gray-700 bg-gray-950 text-brand-600" />
+              <span>Adjust the sample fee already charged (₹{Math.round(sampleFee.amount).toLocaleString('en-IN')} incl. GST) on this order's proforma, as an amount already paid</span>
+            </label>
+          )}
         </div>
       )}
 
@@ -543,35 +570,48 @@ export default function NewOrder() {
         {isNewBrand && (
           <div className="bg-gray-900 border border-brand-900/60 rounded-2xl p-4 sm:p-5">
             <p className="text-xs uppercase font-bold text-brand-400 tracking-wider mb-3">New brand: saved with this order</p>
-            <div className="flex gap-4 items-start">
-              <label className="shrink-0 w-20 h-20 rounded-xl border-2 border-dashed border-gray-700 bg-gray-950 flex items-center justify-center cursor-pointer overflow-hidden hover:border-gray-500" title="Logo or brand photo">
-                {newBrand.logoPreview
-                  ? <img src={newBrand.logoPreview} alt="" className="w-full h-full object-contain" />
-                  : <span className="text-[10px] text-gray-500 text-center leading-tight px-1">＋<br />Logo / photo</span>}
-                <input type="file" accept="image/*" className="hidden" onChange={(e) => {
-                  const f = e.target.files?.[0]; if (!f) return
-                  setNewBrand(b => ({ ...b, logoFile: f, logoPreview: URL.createObjectURL(f) }))
-                }} />
-              </label>
-              <div className="flex-1 grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-3">
-                  <label className={labelClass}>Brand name*</label>
-                  <input value={newBrand.name} onChange={(e) => setNB('name', e.target.value)} placeholder="e.g. Cayani" className={inputClass} />
-                  {newBrand.name.trim() && brands.some(b => b.name.trim().toLowerCase() === newBrand.name.trim().toLowerCase()) && (
-                    <p className="text-[11px] text-amber-300 -mt-2 mb-1">You already have a brand with this name. The order will go to it.</p>
-                  )}
-                </div>
-                <div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label className={labelClass}>Brand name*</label>
+                <input value={newBrand.name} onChange={(e) => setNB('name', e.target.value)} placeholder="e.g. Kite Co" className={inputClass} />
+                {newBrand.name.trim() && brands.some(b => b.name.trim().toLowerCase() === newBrand.name.trim().toLowerCase()) && (
+                  <p className="text-[11px] text-amber-300 -mt-2 mb-1">You already have a brand with this name. The order will go to it.</p>
+                )}
+              </div>
+              <div>
+                <label className={labelClass}>WhatsApp</label>
+                <input value={newBrand.phone} onChange={(e) => setNB('phone', e.target.value)} inputMode="tel" placeholder="98xxxxxxxx" className={inputClass} />
+              </div>
+              <div>
+                <label className={labelClass}>GSTIN <span className="normal-case font-normal text-gray-500">(optional)</span></label>
+                <input value={newBrand.gstin} maxLength={15} onChange={(e) => setNB('gstin', e.target.value.toUpperCase().replace(/\s/g, ''))} placeholder="Paste GSTIN" className={inputClass} />
+                {newBrand.gstin.length >= 2 && (() => {
+                  const g = newBrand.gstin, st = stateFromGSTIN(g)
+                  if (g.length === 15 && !isGSTINValid(g)) return <p className="text-[11px] text-red-400 -mt-2 mb-1">This GSTIN doesn't look right.</p>
+                  return st ? <p className="text-[11px] text-emerald-400 -mt-2 mb-1">✓ {st} · {/delhi/i.test(st) ? 'CGST + SGST' : 'IGST'}</p> : null
+                })()}
+              </div>
+            </div>
+            {!newBrand.more ? (
+              <button type="button" onClick={() => setNB('more', true)} className="text-[11px] text-gray-400 hover:text-gray-200">＋ Logo and contact person (optional)</button>
+            ) : (
+              <div className="flex gap-4 items-start mt-1">
+                <label className="shrink-0 w-20 h-20 rounded-xl border-2 border-dashed border-gray-700 bg-gray-950 flex items-center justify-center cursor-pointer overflow-hidden hover:border-gray-500" title="Logo or brand photo">
+                  {newBrand.logoPreview
+                    ? <img src={newBrand.logoPreview} alt="" className="w-full h-full object-contain" />
+                    : <span className="text-[10px] text-gray-500 text-center leading-tight px-1">＋<br />Logo / photo</span>}
+                  <input type="file" accept="image/*" className="hidden" onChange={(e) => {
+                    const f = e.target.files?.[0]; if (!f) return
+                    setNewBrand(b => ({ ...b, logoFile: f, logoPreview: URL.createObjectURL(f) }))
+                  }} />
+                </label>
+                <div className="flex-1">
                   <label className={labelClass}>Contact person</label>
                   <input value={newBrand.contact} onChange={(e) => setNB('contact', e.target.value)} className={inputClass} />
                 </div>
-                <div>
-                  <label className={labelClass}>Phone / WhatsApp</label>
-                  <input value={newBrand.phone} onChange={(e) => setNB('phone', e.target.value)} inputMode="tel" className={inputClass} />
-                </div>
               </div>
-            </div>
-            <p className="text-[11px] text-gray-500 mt-1">Saved to Brands when you submit, and added as a client in the invoice app automatically. Add GSTIN and billing details later on the Brands page if needed.</p>
+            )}
+            <p className="text-[11px] text-gray-500 mt-1">Saved to Brands when you submit and added as a client in the invoice app automatically. No GSTIN yet? Fine for the proforma; add it on the Brands page before the tax invoice.</p>
           </div>
         )}
 
@@ -669,6 +709,22 @@ export default function NewOrder() {
                 )}
               </div>
 
+              {!it.pickedGarmentId && !it.coverPhotoUrl && (
+                <label className={`flex items-center gap-3 rounded-2xl border-2 ${it.file ? 'border-gray-700 bg-gray-950' : 'border-dashed border-gray-700 bg-gray-950 hover:border-gray-500'} p-3 cursor-pointer`}>
+                  <span className="w-16 h-16 rounded-xl bg-gray-900 border border-gray-800 overflow-hidden flex items-center justify-center flex-shrink-0">
+                    {it.filePreview ? <img src={it.filePreview} alt="" className="w-full h-full object-cover" /> : <span className="text-2xl">📷</span>}
+                  </span>
+                  <span className="text-sm">
+                    <span className="block font-semibold text-gray-100">{it.file ? 'Photo added ✓' : 'Snap the sample or mockup'}</span>
+                    <span className="block text-[11px] text-gray-500">{it.file ? 'Tap to change. It becomes the cover and job-card photo.' : 'Becomes the cover photo and the picture on job cards'}</span>
+                  </span>
+                  <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => {
+                    const f = e.target.files?.[0]; if (!f) return
+                    setItems(prev => prev.map((x, i) => (i === idx ? { ...x, file: f, filePreview: URL.createObjectURL(f) } : x)))
+                  }} />
+                </label>
+              )}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className={labelClass}>Garment Name*</label>
@@ -733,6 +789,16 @@ export default function NewOrder() {
                           </p>
                         )
                       })()}
+                      {!it.pickedGarmentId && (() => {
+                        const similar = availableGarments.filter(g => g.default_price_per_piece != null).slice(0, 3)
+                        if (!similar.length) return null
+                        return (
+                          <p className="-mt-2 mb-2 text-[11px] text-gray-500">
+                            Similar for this brand: {similar.map(g => `${g.name} ₹${Number(g.default_price_per_piece).toLocaleString('en-IN')}`).join(' · ')}
+                            {canCost && <> · <Link to="/costing" className="text-brand-400">🧮 Cost it</Link></>}
+                          </p>
+                        )
+                      })()}
                     </div>
                     <div>
                       <label className={labelClass}>GST Slab</label>
@@ -762,6 +828,10 @@ export default function NewOrder() {
                 )
               )}
 
+              {!it.pickedGarmentId && !it.coverPhotoUrl && !it.showMore ? (
+                <button type="button" onClick={() => setItems(prev => prev.map((x, i) => (i === idx ? { ...x, showMore: true } : x)))}
+                  className="text-[11px] text-gray-400 hover:text-gray-200">＋ Tech pack / mockup PDF</button>
+              ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                 <div>
                   <label className={labelClass}>Cover Photo</label>
@@ -807,6 +877,7 @@ export default function NewOrder() {
                   />
                 </div>
               </div>
+              )}
 
               <div>
                 <div className="flex items-center justify-between gap-2 mb-1.5">
