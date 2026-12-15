@@ -124,7 +124,25 @@ export default function Costing() {
   }
 
   function open(row) {
-    if (row.inputs?.imported) { toast('This one came from the old Costing app, which only kept the totals. Start a new costing to change the numbers.', 'info'); return }
+    if (row.inputs?.imported) {
+      // The old app only kept each line's amount: put those in as-is (fabric as rate × 1, stitching as
+      // one day's pay for one piece) so the totals match, and save it as a new costing.
+      const b = row.breakdown || {}, base = garmentInputs(defaults)
+      const cost = Number(row.total_cost) || 0, sale = Number(row.sale_price) || 0
+      const type = row.order_type === 'bulk' ? 'bulk' : 'low'
+      const pct = cost > 0 && sale > 0 ? r2((sale / cost - 1) * 100) : null
+      const g2 = { ...base, order_type: type, fabric_rate: b.fabric ?? '', fabric_used: b.fabric != null ? 1 : '',
+        tailor_salary: b.stitching ? r2(b.stitching * (Number(base.working_days) || 25)) : '', pieces_per_day: b.stitching ? 1 : '',
+        misc: b.misc ?? base.misc, packing: b.packing ?? base.packing, shipping: b.shipping ?? base.shipping }
+      for (const [k] of GARMENT_FIELDS) if (b[k] != null && b[k] !== 0) g2[k] = b[k]
+      if (pct != null) g2[type === 'bulk' ? 'margin_bulk' : 'margin_low'] = pct
+      setEditing(null); setOtherBrand(!row.brand_id && !!row.brand_name)
+      setLink({ brand_id: row.brand_id || '', brand_name: row.brand_name || '', garment_id: row.garment_id || '', product_id: row.product_id || '', notes: row.notes || '' })
+      setNames(x => ({ ...x, garment: row.name })); setG(g2)
+      goTab('garment'); window.scrollTo({ top: 0, behavior: 'smooth' })
+      toast('Copied into the calculator. Saving makes a new costing; the old one stays as it is.', 'info')
+      return
+    }
     setEditing(row); setOtherBrand(!row.brand_id && !!row.brand_name)
     setLink({ brand_id: row.brand_id || '', brand_name: row.brand_name || '', garment_id: row.garment_id || '', product_id: row.product_id || '', notes: row.notes || '' })
     setNames(x => ({ ...x, [row.kind]: row.name }))
@@ -427,6 +445,8 @@ function SavedList({ saved, brands, garments, orders, onOpen, reload }) {
   const [kind, setKind] = useState('')
   const [type, setType] = useState('')
   const [linking, setLinking] = useState(null)
+  const [shown, setShown] = useState(() => new Set())     // costings with their breakdown open
+  const toggle = id => setShown(o => { const n = new Set(o); n.has(id) ? n.delete(id) : n.add(id); return n })
   const brandName = r => brands.find(b => b.id === r.brand_id)?.name || r.brand_name || '—'
   const list = saved.filter(r => (!kind || r.kind === kind) && (!type || r.order_type === type)
     && (!q || `${r.name} ${brandName(r)}`.toLowerCase().includes(q.toLowerCase())))
@@ -488,15 +508,85 @@ function SavedList({ saved, brands, garments, orders, onOpen, reload }) {
                 </div>
               </div>
               <div className="flex gap-3 mt-2 text-xs">
+                <button onClick={() => toggle(r.id)} aria-expanded={shown.has(r.id)} className="text-gray-200 hover:text-white">{shown.has(r.id) ? '▴ Hide breakdown' : '▾ Breakdown'}</button>
                 {!r.inputs?.imported && <button onClick={() => onOpen(r)} className="text-brand-400 hover:text-brand-300">Open</button>}
+                {r.inputs?.imported && r.kind === 'garment' && <button onClick={() => onOpen(r)} className="text-brand-400 hover:text-brand-300" title="Copy these numbers into the calculator to change them">Copy to edit</button>}
                 {r.kind === 'garment' && <button onClick={() => setLinking(r)} className="text-gray-400 hover:text-gray-200">🔗 Link</button>}
                 <button onClick={() => del(r)} className="text-red-400 hover:text-red-300 ml-auto">Delete</button>
               </div>
+              {shown.has(r.id) && <Breakdown r={r} />}
               {linking?.id === r.id && <LinkEditor row={r} brands={brands} garments={garments} orders={orders} onDone={() => { setLinking(null); reload() }} />}
             </div>
           )
         })}
       </div>
+    </div>
+  )
+}
+
+// Everything a saved costing is made of, with how each line was worked out when the inputs were kept.
+const SP_ROWS = [
+  ['operatorPerDay', 'Operator per day'], ['totalElectricity', 'Electricity (total)'], ['electricityPerDesign', 'Electricity per design'],
+  ['makingPerDesign', 'Making per design (ink + power)'], ['totalPrints', 'Total prints', 'n'], ['jobWork', 'Job work'], ['perDay', 'Per day (with misc + operator)'],
+  ['totalProject', 'Total project (with screens)'], ['priceWithScreen', 'Price with screen'], ['priceWithoutScreen', 'Price without screen'], ['perPiece', 'Per piece'],
+]
+const EMB_ROWS = [
+  ['time', 'Time per design (min)', 'n'], ['threadLength', 'Thread length (m)', 'n'], ['costPerMeter', 'Thread cost per metre'], ['threadCost', 'Thread cost'],
+  ['electricityPerMinute', 'Electricity per minute'], ['operatorPerMinute', 'Operator per minute'], ['operatorPerDesign', 'Operator per design'],
+  ['beforeMisc', 'Cost before misc'], ['withMisc', 'Cost with misc'], ['finalPrice', 'Final price'],
+]
+function Breakdown({ r }) {
+  const b = r.breakdown || {}, i = r.inputs || {}
+  const num = v => Number(v || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })
+  if (r.kind !== 'garment') {
+    const rows = (r.kind === 'screen_print' ? SP_ROWS : EMB_ROWS).filter(([k]) => b[k] != null)
+    return (
+      <div className="mt-3 border-t border-gray-800 pt-3 text-xs">
+        <table className="w-full tabular-nums">
+          <tbody>{rows.map(([k, l, t]) => (
+            <tr key={k} className="border-b border-gray-800/60"><td className="py-1 text-gray-400">{l}</td><td className="py-1 text-right text-gray-100">{t === 'n' ? num(b[k]) : inr(b[k])}</td></tr>
+          ))}</tbody>
+        </table>
+        {!rows.length && <p className="text-gray-500">No breakdown was saved for this one.</p>}
+      </div>
+    )
+  }
+  const cost = Number(r.total_cost) || 0, sale = Number(r.sale_price) || 0
+  const lines = GARMENT_LINES.map(([k, l]) => [k, l, Number(b[k]) || 0])
+  const used = lines.filter(([, , v]) => v > 0), zero = lines.length - used.length
+  const how = {
+    fabric: i.fabric_rate !== undefined && i.fabric_used !== undefined && !i.imported ? `${inr(i.fabric_rate)} × ${num(i.fabric_used)} m` : '',
+    stitching: i.tailor_salary && i.pieces_per_day && !i.imported ? `${inr(i.tailor_salary)} ÷ ${num(i.working_days || 25)} days ÷ ${num(i.pieces_per_day)} pcs/day` : '',
+  }
+  const margin = cost > 0 ? r2((sale - cost) / cost * 100) : null
+  return (
+    <div className="mt-3 border-t border-gray-800 pt-3 text-xs">
+      <table className="w-full tabular-nums">
+        <thead><tr className="text-[10px] uppercase tracking-wide text-gray-500"><th className="text-left font-normal pb-1">Line</th><th className="text-right font-normal pb-1">Per piece</th><th className="text-right font-normal pb-1 w-28">Share of cost</th></tr></thead>
+        <tbody>
+          {used.map(([k, l, v]) => {
+            const pct = cost > 0 ? (v / cost) * 100 : 0
+            return (
+              <tr key={k} className="border-b border-gray-800/60">
+                <td className="py-1 text-gray-300">{l}{how[k] && <span className="text-gray-500"> · {how[k]}</span>}</td>
+                <td className="py-1 text-right text-gray-100">{inr(v)}</td>
+                <td className="py-1 pl-3">
+                  <div className="flex items-center gap-2 justify-end">
+                    <div className="h-1.5 w-16 bg-gray-800 rounded-full overflow-hidden"><div className="h-full bg-brand-500" style={{ width: `${Math.min(100, pct)}%` }} /></div>
+                    <span className="text-gray-400 w-9 text-right">{Math.round(pct)}%</span>
+                  </div>
+                </td>
+              </tr>
+            )
+          })}
+          <tr><td className="pt-2 font-semibold text-gray-200">Total cost</td><td className="pt-2 text-right font-semibold text-gray-100">{inr(cost)}</td><td /></tr>
+          <tr><td className="py-0.5 text-gray-400">Margin{r.order_type ? ` (${r.order_type})` : ''}</td><td className="py-0.5 text-right text-gray-300">{margin != null ? `${margin}% · ${inr(sale - cost)}` : '—'}</td><td /></tr>
+          <tr><td className="py-0.5 font-semibold text-gray-200">Sale price</td><td className="py-0.5 text-right font-semibold text-emerald-400">{inr(sale)}</td><td /></tr>
+        </tbody>
+      </table>
+      {zero > 0 && <p className="text-gray-600 mt-1">{zero} line{zero === 1 ? '' : 's'} at ₹0 not shown.</p>}
+      {i.imported && <p className="text-gray-500 mt-1">From the old Costing app: it kept each line's amount but not how it was worked out.</p>}
+      {r.notes && <p className="text-gray-400 mt-1">📝 {r.notes}</p>}
     </div>
   )
 }
