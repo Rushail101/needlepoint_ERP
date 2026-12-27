@@ -712,19 +712,27 @@ export default function NewOrder() {
               </div>
 
               {!it.pickedGarmentId && !it.coverPhotoUrl && (
-                <label className={`flex items-center gap-3 rounded-2xl border-2 ${it.file ? 'border-gray-700 bg-gray-950' : 'border-dashed border-gray-700 bg-gray-950 hover:border-gray-500'} p-3 cursor-pointer`}>
+                <div className="flex items-center gap-3 rounded-2xl border-2 border-dashed border-gray-700 bg-gray-950 p-3">
                   <span className="w-16 h-16 rounded-xl bg-gray-900 border border-gray-800 overflow-hidden flex items-center justify-center flex-shrink-0">
                     {it.filePreview ? <img src={it.filePreview} alt="" className="w-full h-full object-cover" /> : <span className="text-2xl">📷</span>}
                   </span>
-                  <span className="text-sm">
-                    <span className="block font-semibold text-gray-100">{it.file ? 'Photo added ✓' : 'Snap the sample or mockup'}</span>
-                    <span className="block text-[11px] text-gray-500">{it.file ? 'Tap to change. It becomes the cover and job-card photo.' : 'Becomes the cover photo and the picture on job cards'}</span>
-                  </span>
-                  <input type="file" accept="image/*" capture="environment" className="hidden" onChange={(e) => {
-                    const f = e.target.files?.[0]; if (!f) return
-                    setItems(prev => prev.map((x, i) => (i === idx ? { ...x, file: f, filePreview: URL.createObjectURL(f) } : x)))
-                  }} />
-                </label>
+                  <div className="text-sm min-w-0">
+                    <span className="block font-semibold text-gray-100">{it.file ? 'Photo added ✓' : 'Add the sample or mockup'}</span>
+                    <span className="block text-[11px] text-gray-500 mb-2">Becomes the cover photo and the picture on job cards</span>
+                    <div className="flex flex-wrap gap-2">
+                      {[['📷 Take photo', 'environment'], ['🖼 Upload image', undefined]].map(([text, capture]) => (
+                        <label key={text} className="text-xs font-semibold text-gray-200 bg-gray-900 border border-gray-700 hover:border-gray-500 rounded-lg px-3 py-2 cursor-pointer">
+                          {text}
+                          <input type="file" accept="image/*" capture={capture} className="hidden" onChange={(e) => {
+                            const f = e.target.files?.[0]; if (!f) return
+                            e.target.value = ''
+                            setItems(prev => prev.map((x, i) => (i === idx ? { ...x, file: f, filePreview: URL.createObjectURL(f) } : x)))
+                          }} />
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </div>
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
