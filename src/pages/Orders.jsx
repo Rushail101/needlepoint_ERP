@@ -10,7 +10,7 @@ import { can } from '../permissions.js'
 import { exportBatchOrderPDF } from '../pdfExport.js'
 import { orderKeyOf, loadOrderBilling, loadOrderDocuments, billingBadge } from '../billing.js'
 import OrderDocs from '../components/OrderDocs.jsx'
-import { deleteOrder, canDeleteOrders } from '../orderDelete.js'
+import { deleteOrder, canDeleteOrders, deleteOrdersKeepDocs } from '../orderDelete.js'
 import { toast } from '../components/Toast.jsx'
 import { canMakeProforma } from '../proforma.js'
 import { deliveryStatus, isDone, todayISO, addDays } from '../production.js'
@@ -102,6 +102,8 @@ export default function Orders() {
   const [view, setView] = useState(searchParams.get('view') || '')
   const [stageFilter, setStageFilter] = useState(searchParams.get('stage') || '')
   const [docs, setDocs] = useState([])
+  const [picked, setPicked] = useState(null)   // null = not selecting, else a Set of card ids
+  const [removing, setRemoving] = useState(false)
 
   const load = async () => {
     setLoading(true)
@@ -217,6 +219,30 @@ export default function Orders() {
       return new Date(b.created_at) - new Date(a.created_at)
     })
 
+  const togglePick = id => setPicked(prev => { const next = new Set(prev); next.has(id) ? next.delete(id) : next.add(id); return next })
+  // In select mode a tap on a card ticks it instead of opening it.
+  const pickProps = id => picked ? { onClickCapture: e => { e.preventDefault(); e.stopPropagation(); togglePick(id) } } : {}
+  const tick = id => picked && (
+    <span className={`absolute top-1.5 left-1.5 z-20 w-6 h-6 rounded-full border-2 flex items-center justify-center text-xs font-bold ${picked.has(id) ? 'bg-brand-600 border-brand-600 text-white' : 'bg-black/60 border-gray-400'}`}>
+      {picked.has(id) ? '✓' : ''}
+    </span>
+  )
+
+  const deletePicked = async () => {
+    const products = groupedOrders.filter(g => picked.has(g.id)).flatMap(itemsOf)
+    if (!products.length) return
+    setRemoving(true)
+    try {
+      const res = await deleteOrdersKeepDocs(products)
+      if (res) {
+        toast(res.kept?.length ? `Deleted. Kept in Accounts: ${res.kept.join(', ')}` : 'Deleted', 'success', 8000)
+        setPicked(null)
+        load()
+      }
+    } catch (e) { toast(e.message, 'error', 9000) }
+    setRemoving(false)
+  }
+
   const handleCopySummary = async () => {
     if (!selectedBatch) return
     const text = generateConciseBatchSummary(selectedBatch, showFinancials)
@@ -232,14 +258,22 @@ export default function Orders() {
           <h2 className="text-xl font-bold text-gray-100">Orders</h2>
           {isClient && <p className="text-xs text-brand-400 font-medium">Viewing production runs for {user.name}</p>}
         </div>
-        {canCreate && (
-          <Link
-            to="/orders/new"
-            className="bg-brand-600 hover:bg-brand-700 text-white rounded-xl px-4 py-2 font-semibold text-sm"
-          >
-            + Add Order
-          </Link>
-        )}
+        <div className="flex gap-2">
+          {canDeleteOrders(user) && (
+            <button type="button" onClick={() => setPicked(picked ? null : new Set())}
+              className="bg-gray-800 border border-gray-700 text-gray-200 rounded-xl px-4 py-2 font-semibold text-sm">
+              {picked ? 'Cancel' : 'Select'}
+            </button>
+          )}
+          {canCreate && !picked && (
+            <Link
+              to="/orders/new"
+              className="bg-brand-600 hover:bg-brand-700 text-white rounded-xl px-4 py-2 font-semibold text-sm"
+            >
+              + Add Order
+            </Link>
+          )}
+        </div>
       </div>
 
       {!isClient && canCreate && <BrandRequests onChange={load} />}
@@ -311,9 +345,11 @@ export default function Orders() {
               return (
                 <div
                   key={item.id}
+                  {...pickProps(item.id)}
                   onClick={() => { setSelectedBatch(item); setDocs([]); if (showFinancials) loadOrderDocuments(orderKeyOf(item.items[0])).then(setDocs) }}
                   className="bg-gray-900 border border-gray-800 rounded-xl overflow-hidden hover:border-brand-500/60 transition cursor-pointer flex flex-col group relative"
                 >
+                  {tick(item.id)}
                   <div className="aspect-square bg-gray-950 p-1.5 grid grid-cols-2 gap-1 overflow-hidden relative">
                     {previews.map((p, pIdx) => (
                       <div key={p.id || pIdx} className="w-full h-full bg-gray-800 rounded overflow-hidden flex items-center justify-center">
@@ -377,8 +413,9 @@ export default function Orders() {
             const pDs = deliveryStatus(p)
 
             return (
-              <div key={p.id} className="bg-gray-900 border border-gray-800 rounded-xl overflow-hidden hover:border-gray-700 transition relative">
-                {!isClient && can(user, 'edit_garments') && (
+              <div key={p.id} {...pickProps(p.id)} className="bg-gray-900 border border-gray-800 rounded-xl overflow-hidden hover:border-gray-700 transition relative cursor-pointer">
+                {tick(p.id)}
+                {!picked && !isClient && can(user, 'edit_garments') && (
                   <button
                     onClick={(e) => { e.preventDefault(); setEditing(p) }}
                     className="absolute top-1.5 right-1.5 z-10 bg-black/60 hover:bg-black/80 text-white rounded-full w-7 h-7 flex items-center justify-center text-sm"
@@ -432,6 +469,22 @@ export default function Orders() {
             )
           })}
         </div>
+      )}
+
+      {picked && (
+        <>
+          <div className="h-24" />
+          <div className="fixed inset-x-3 bottom-20 sm:bottom-4 z-50 max-w-xl mx-auto bg-gray-900 border border-gray-700 rounded-2xl p-3 shadow-2xl flex items-center gap-2">
+            <span className="text-sm text-gray-100 font-semibold flex-1">{picked.size} selected</span>
+            <button type="button" onClick={() => setPicked(new Set(filtered.map(g => g.id)))} className="text-xs text-gray-300 px-2 py-2">
+              Select all {filtered.length}
+            </button>
+            <button type="button" onClick={deletePicked} disabled={!picked.size || removing}
+              className="bg-red-600 hover:bg-red-500 text-white rounded-xl px-3 py-2 text-xs font-bold disabled:opacity-40">
+              {removing ? 'Deleting…' : 'Delete, keep invoices'}
+            </button>
+          </div>
+        </>
       )}
 
       {/* BATCH DETAIL MODAL */}
