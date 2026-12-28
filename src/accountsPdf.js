@@ -69,11 +69,18 @@ export function printInvoice(invoice, items, party, biz, invPayments, isCreditNo
   const lineDiscTotal = calc.reduce((s, i) => s + i.discAmt, 0);
   const invLevelDisc = Number(invoice.discount_amount || 0);
   const invLevelDiscPct = Number(invoice.discount_percent || 0);
-  const grandExact = preDiscGrand - invLevelDisc;
   // invoice.total is the authoritative payable amount (it's what was saved,
   // and may have round-off applied) — use it for the printed total, and
   // surface any gap from the exact figure as its own "Round Off" line.
+  // An invoice-level discount / adjustment is normally already inside the saved
+  // line taxable values, so it must not be taken off a second time. Only old
+  // rows without saved taxable values still need it subtracted here.
+  const discApplied = invLevelDisc > 0 && (invoice.total == null
+    || Math.abs(Number(invoice.total) - preDiscGrand) < Math.abs(Number(invoice.total) - (preDiscGrand - invLevelDisc)));
+  const grandExact = discApplied ? preDiscGrand : preDiscGrand - invLevelDisc;
   const grand = invoice.total != null ? Number(invoice.total) : grandExact;
+  const discBeforeTax = discApplied && preDiscGrand > 0 ? subtotal * invLevelDisc / preDiscGrand : 0;
+  const discName = invoice.discount_label || 'Discount';
   const roundOffAmt = grand - grandExact;
   const discTotal = lineDiscTotal; // line-item discounts (already baked into taxable)
   const totalPaid = (invPayments || []).reduce((s, p) => s + Number(p.amount), 0);
@@ -249,6 +256,8 @@ tbody tr:nth-child(even) td{background:#fafafa}
   </div>
   <div class="tots-col">
     <table>
+      ${discApplied ? `<tr><td>Amount before ${discName.toLowerCase()}</td><td class="r">${(subtotal + discBeforeTax).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td></tr>
+      <tr><td>${discName}${discName === 'Discount' && invLevelDiscPct > 0 ? ` (${invLevelDiscPct.toFixed(2)}%)` : ''}<div style="font-size:8px;color:#777">₹${invLevelDisc.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} including GST</div></td><td class="r" style="color:#b00">-${discBeforeTax.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</td></tr>` : ''}
       <tr><td>Subtotal (Taxable)</td><td class="r">${subtotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>
       ${discTotal > 0 ? `<tr><td>Item Discounts</td><td class="r" style="color:#b00">-${discTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>` : ''}
       ${Object.entries(gstGroups).sort(([a], [b]) => Number(a) - Number(b)).map(([r, g]) =>
@@ -257,7 +266,7 @@ tbody tr:nth-child(even) td{background:#fafafa}
              <tr><td>SGST @ ${Number(r) / 2}%</td><td class="r">${g.sgst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>`
           : `<tr><td>IGST @ ${r}%</td><td class="r">${g.igst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>`
       ).join('')}
-      ${invLevelDisc > 0 ? `<tr><td>Discount${invLevelDiscPct > 0 ? ` (${invLevelDiscPct.toFixed(2)}%)` : ''}</td><td class="r" style="color:#b00">-${invLevelDisc.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>` : ''}
+      ${invLevelDisc > 0 && !discApplied ? `<tr><td>${discName}${invLevelDiscPct > 0 ? ` (${invLevelDiscPct.toFixed(2)}%)` : ''}</td><td class="r" style="color:#b00">-${invLevelDisc.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>` : ''}
       ${Math.abs(roundOffAmt) > 0.004 ? `<tr><td>Round Off</td><td class="r">${roundOffAmt >= 0 ? '+' : '-'}${Math.abs(roundOffAmt).toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>` : ''}
       <tr class="grand-row"><td><strong>Total</strong></td><td class="r"><strong>₹${grand.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</strong></td></tr>
       ${totalPaid > 0 ? `<tr><td>Paid</td><td class="r">-₹${totalPaid.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</td></tr>` : ''}
